@@ -1,0 +1,4 @@
+line-length = 170
+[lint]
+select = ["E", "F", "W", "I", "UP", "B"]
+ignore = ["B008", "B905"]  # B008: Depends() in defaults is how FastAPI works

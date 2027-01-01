@@ -1,81 +1,43 @@
-from typing import List, Dict
-from app.schemas.schemas import SimplifiedSettlement
+"""Group balances, computed in integer paise so splits always add up exactly."""
 
-def calculate_net_balances(expenses: List[dict], settlements: List[dict], members: List[dict]) -> Dict[str, dict]:
-    """
-    Computes net balances for each group member.
-    Returns dict: { user_id: { "name": str, "net": float } }
-    """
-    balances = {m["user_id"]: {"name": m["member_name"], "net": 0.0} for m in members}
 
-    # Process expenses
-    for exp in expenses:
-        paid_by = exp["paid_by"]
-        if paid_by in balances:
-            balances[paid_by]["net"] += exp["amount"]
-        
-        for split in exp.get("splits", []):
-            u_id = split["user_id"]
-            if u_id in balances:
-                balances[u_id]["net"] -= split["amount_owed"]
+def to_minor(amount: float) -> int:
+    return round(amount * 100)
 
-    # Process settlements already made
+
+def equal_split(amount: float, member_ids: list[str]) -> dict[str, float]:
+    """₹100 between 3 → 33.34 + 33.33 + 33.33; leftover paise go to the first members."""
+    share, leftover = divmod(to_minor(amount), len(member_ids))
+    return {m: (share + (1 if i < leftover else 0)) / 100 for i, m in enumerate(member_ids)}
+
+
+def net_balances(expenses: list[dict], settlements: list[dict], member_ids: list[str]) -> dict[str, int]:
+    """Paise per member: positive = is owed money, negative = owes money."""
+    net = dict.fromkeys(member_ids, 0)
+    for e in expenses:
+        net[e["paid_by"]] += to_minor(e["amount"])
+        for member_id, owed in e["splits"].items():
+            net[member_id] -= to_minor(owed)
     for s in settlements:
-        payer = s["payer_id"]
-        payee = s["payee_id"]
-        amt = s["amount"]
-        if payer in balances:
-            balances[payer]["net"] += amt
-        if payee in balances:
-            balances[payee]["net"] -= amt
+        net[s["payer_id"]] += to_minor(s["amount"])
+        net[s["payee_id"]] -= to_minor(s["amount"])
+    return net
 
-    return balances
 
-def simplify_group_debts(expenses: List[dict], settlements: List[dict], members: List[dict]) -> List[SimplifiedSettlement]:
+def simplify_debts(net: dict[str, int]) -> list[tuple[str, str, float]]:
+    """Greedily match the largest debtor with the largest creditor.
+
+    Every payment clears at least one person, so n people need at most n-1 payments.
+    Returns (payer, payee, amount) tuples.
     """
-    Greedy balance minimization algorithm to minimize total transactions.
-    Reduces N balances down to at most N - 1 transactions.
-    """
-    net_map = calculate_net_balances(expenses, settlements, members)
-
-    debtors = []   # (user_id, name, amount_owed_positive)
-    creditors = [] # (user_id, name, amount_credit_positive)
-
-    for u_id, info in net_map.items():
-        net = round(info["net"], 2)
-        if net < -0.01:
-            debtors.append([u_id, info["name"], abs(net)])
-        elif net > 0.01:
-            creditors.append([u_id, info["name"], net])
-
-    # Sort debtors descending by debt, creditors descending by credit
-    debtors.sort(key=lambda x: x[2], reverse=True)
-    creditors.sort(key=lambda x: x[2], reverse=True)
-
-    results: List[SimplifiedSettlement] = []
-
-    i = 0
-    j = 0
+    debtors = sorted(([m, -v] for m, v in net.items() if v < 0), key=lambda x: -x[1])
+    creditors = sorted(([m, v] for m, v in net.items() if v > 0), key=lambda x: -x[1])
+    payments, i, j = [], 0, 0
     while i < len(debtors) and j < len(creditors):
-        debtor_id, debtor_name, debt_amt = debtors[i]
-        creditor_id, creditor_name, credit_amt = creditors[j]
-
-        settle_amt = round(min(debt_amt, credit_amt), 2)
-        if settle_amt > 0:
-            results.append(SimplifiedSettlement(
-                payer_id=debtor_id,
-                payer_name=debtor_name,
-                payee_id=creditor_id,
-                payee_name=creditor_name,
-                amount=settle_amt
-            ))
-
-        debtors[i][2] = round(debtors[i][2] - settle_amt, 2)
-        creditors[j][2] = round(creditors[j][2] - settle_amt, 2)
-
-        if debtors[i][2] <= 0.01:
-            i += 1
-        if creditors[j][2] <= 0.01:
-            j += 1
-
-    return results
+        pay = min(debtors[i][1], creditors[j][1])
+        payments.append((debtors[i][0], creditors[j][0], pay / 100))
+        debtors[i][1] -= pay
+        creditors[j][1] -= pay
+        i += debtors[i][1] == 0
+        j += creditors[j][1] == 0
+    return payments

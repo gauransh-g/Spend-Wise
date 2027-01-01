@@ -1,418 +1,121 @@
-import { useState, useRef } from 'react';
-import { Upload, Sparkles, CheckCircle, FileText, X } from 'lucide-react';
-import { scanReceipt, createTransaction } from '../services/api';
-import { parseReceiptLocal } from '../utils/parseReceipt';
+import { useEffect, useRef, useState } from 'react';
+import { ScanLine, Trash2, Upload } from 'lucide-react';
+import { api, type Receipt } from '../lib/api';
+import { message, money, shortDate, todayISO } from '../lib/format';
+import { ActionForm, Empty, Field, Loading, PageHeader, useLoad, useToast } from '../lib/ui';
+import { CategorySelect } from './TransactionForm';
 
-const SAMPLE_RECEIPTS = [
-  {
-    label: 'FreshMart bill',
-    text: `FreshMart Supermarket
+const SAMPLE = `FreshMart Supermarket
 Invoice No : FM/24-25/0815/1267
-Invoice Date : 15-08-2024 11:34 AM
+Invoice Date : 15-08-2026 11:34 AM
 1 Aashirvaad Atta 5kg 11010010 1 275.00 275.00
 2 Amul Taaza Milk 1L 0401 2 64.00 128.00
 3 India Gate Basmati Rice 1kg 10063020 1 140.00 140.00
 4 Fortune Sunflower Oil 1L 15121100 1 149.00 149.00
-5 Tata Salt 1kg 25010090 1 20.00 20.00
-6 Sugar 1kg 17019910 1 45.00 45.00
-7 Nescafe Classic 50g 21011100 1 115.00 115.00
-8 Dove Soap 100g 34011110 2 38.00 76.00
-9 Colgate Strong Teeth 200g 33061010 1 98.00 98.00
-10 Dettol Handwash 200ml 34013019 1 99.00 99.00
-CGST (2.5%) ₹27.50
-SGST (2.5%) ₹27.50
-Amount Payable ₹1,155.00`
-  },
-  {
-    label: 'DMart Ready bill',
-    text: `DMart Ready
-Avenue Supermarts Ltd.
-Phone: 020 6647 1888
-GSTIN: 27AABCA0103P1Z1
-TAX INVOICE
-Bill No : DRPN240812001234  Store Code : 10023
-Bill Date : 12-08-2024 18:42  Store : Viman Nagar, Pune
-Cashier : 1057 - Rahul  POS : 04
-Sr No. Item Description HSN Qty MRP (₹) Amount (₹)
-
-1 Daawat Rozana Basmati Rice 1kg 10063020 1 120.00 120.00
-2 Amul Gold Milk 1L 04012010 2 64.00 128.00
-3 Maggi 2-Minute Noodles 140g 19021910 2 16.00 32.00
-4 Tata Tea Premium 250g 09023010 1 145.00 145.00
-5 Sunflower Oil 1L (Freedom) 15121110 1 135.00 135.00
-6 Dettol Soap 125g (Lime) 34011110 2 42.00 84.00
-7 Colgate Strong Teeth 200g 33061010 1 98.00 98.00
-8 Surf Excel Matic Top Load 1kg 34022020 1 270.00 270.00
-9 Sugar 1kg 17019910 1 45.00 45.00
-10 Bananas (6 pcs) 08039000 1 30.00 30.00
-
-Total Items: 10
-Subtotal 1,087.00
-Discount -0.00
-Taxable Amount 1,087.00
-CGST (2.5%) 27.18
-SGST (2.5%) 27.18
-Grand Total ₹1,141.36
-Rounded Off -0.36
-Amount Payable ₹1,141.00
-Payment Mode : UPI
-Paid Amount : ₹1,141.00`
-  },
-  {
-    label: 'Zomato receipt',
-    text: 'Zomato - Food & Dining\nChicken Biryani x2 ₹480\nPaneer Tikka x1 ₹220\nDelivery ₹40\nGST ₹15\nTotal: ₹755'
-  },
-  {
-    label: 'Amazon invoice',
-    text: 'Amazon.in Order #402-3456789\nBoAt Rockerz Headphones ₹1,299\nShipping ₹0 (Prime)\nTotal: ₹1,299'
-  },
-  {
-    label: 'Big Bazaar bill',
-    text: 'Big Bazaar Receipt\nMilk 2L x3 ₹180\nBread ₹45\nRice 5kg ₹320\nSoap x4 ₹120\nTotal: ₹665'
-  },
-  {
-    label: 'Petrol bunk',
-    text: 'BPCL Fuel Station\nPetrol 8L @ ₹106.19/L ₹849\nGST 18% ₹153\nTotal: ₹1,002'
-  },
-  {
-    label: 'Pharmacy bill',
-    text: 'MedPlus Pharmacy\nParacetamol 500mg x2 ₹25\nVitamin C 1g x1 ₹120\nCough Syrup 100ml ₹85\nTotal: ₹230'
-  },
-  {
-    label: 'Cafe (no Total line)',
-    text: "Cafe Mocha\nCaffe Latte Rs 220\nChocolate Muffin Rs 90\nIced Tea 80"
-  },
-];
+5 Nescafe Classic 50g 21011100 1 115.00 115.00
+CGST (2.5%) ₹20.18
+SGST (2.5%) ₹20.18
+Amount Payable ₹847.36`;
 
 export default function ReceiptScannerView() {
-  const [ocrText, setOcrText] = useState('');
-  const [parsing, setParsing] = useState(false);
-  const [result, setResult] = useState<any>(null);
-  const [dragOver, setDragOver] = useState(false);
+  const toast = useToast();
+  const input = useRef<HTMLInputElement>(null);
+  const [file, setFile] = useState<File | null>(null);
+  const [preview, setPreview] = useState('');
+  const [text, setText] = useState('');
+  const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
-  const [saved, setSaved] = useState(false);
-  const [activePreset, setActivePreset] = useState<string | null>(null);
-  const [uploadedFile, setUploadedFile] = useState<string | null>(null);
-  const [selectedFile, setSelectedFile] = useState<File | null>(null);
-  const fileInputRef = useRef<HTMLInputElement>(null);
+  const [dragging, setDragging] = useState(false);
+  const [receipt, setReceipt] = useState<Receipt | null>(null);
+  const { data: history, error: historyError, reload } = useLoad(api.receipts);
 
-  const handleSample = (s: typeof SAMPLE_RECEIPTS[0]) => {
-    setOcrText(s.text);
-    setResult(null);
+  useEffect(() => () => { if (preview) URL.revokeObjectURL(preview); }, [preview]);
+  const choose = (f?: File) => {
+    if (!f) return;
     setError('');
-    setSaved(false);
-    setActivePreset(s.label);
-    setUploadedFile(null);
-    setSelectedFile(null);
+    if (!f.type.startsWith('image/') && f.type !== 'application/pdf') return setError('Choose a photo or a PDF.');
+    if (f.size > 8 * 1024 * 1024) return setError('Files can be up to 8 MB.');
+    setFile(f);
+    setText('');
+    setPreview(f.type.startsWith('image/') ? URL.createObjectURL(f) : '');
   };
-
-  const handleFileSelect = (file: File) => {
-    if (!file) return;
-    if (file.size > 10 * 1024 * 1024) { setError('File too large. Max 10 MB.'); return; }
-    setUploadedFile(file.name);
-    setSelectedFile(file);
-    setActivePreset(null);
-    setResult(null);
-    setSaved(false);
+  const scan = async () => {
+    setBusy(true);
     setError('');
-    const reader = new FileReader();
-    reader.onload = (e) => {
-      const text = String(e.target?.result || '');
-      const isText = file.type.startsWith('text') || /\.(txt|csv)$/i.test(file.name);
-      if (isText && text.trim()) {
-        setOcrText(text);
-      } else if (file.type.startsWith('image/')) {
-        setOcrText('');
-      } else {
-        setError('Select a receipt image or paste the receipt text below.');
-      }
-    };
-    if (file.type.startsWith('text') || /\.(txt|csv)$/i.test(file.name)) reader.readAsText(file);
-    else if (!file.type.startsWith('image/')) setError('Select a receipt image or paste the receipt text below.');
+    setReceipt(null);
+    try { setReceipt(await api.scanReceipt(text.trim() ? { text } : { file: file! })); } catch (e) { setError(message(e)); } finally { setBusy(false); }
   };
-
-  const handleDrop = (e: React.DragEvent) => {
-    e.preventDefault();
-    setDragOver(false);
-    const file = e.dataTransfer.files[0];
-    if (file) handleFileSelect(file);
-  };
-
-  const handleFileInput = (e: React.ChangeEvent<HTMLInputElement>) => {
-    const file = e.target.files?.[0];
-    if (file) handleFileSelect(file);
-    e.target.value = ''; // Reset so same file can be picked again
-  };
-
-  const buildResult = (parsed: any, data: any, local = parseReceiptLocal(ocrText)) => {
-    const backendItems = Array.isArray(data?.items) ? data.items : [];
-    const items = (backendItems.length ? backendItems : local.items).map((i: any) => ({
-      item: i.item_name ?? i.item ?? i.name,
-      qty: i.quantity ?? i.qty ?? 1,
-      price: Number(i.total_price ?? i.unit_price ?? i.price ?? 0),
-      category: parsed.category ?? local.category ?? 'Other',
-    }));
-    const itemSum = items.reduce((a: number, i: any) => a + Number(i.price || 0), 0);
-    const total = Number(parsed.total) || Number(local.total) || itemSum || 0;
-    return {
-      merchant: parsed.merchant || local.merchant || ocrText.split('\n')[0],
-      date: parsed.date || local.date || new Date().toISOString().slice(0, 10),
-      total,
-      category: parsed.category || local.category || 'Other',
-      currency: parsed.currency || 'INR',
-      items,
-      tax: Number(parsed.tax ?? local.tax ?? 0),
-    };
-  };
-
-  const handleParse = async () => {
-    if (!ocrText.trim() && !selectedFile) return;
-    setParsing(true);
-    setError('');
-    setResult(null);
-    setSaved(false);
-    const local = parseReceiptLocal(ocrText);
-    try {
-      const data = await scanReceipt(ocrText, selectedFile ?? undefined);
-      if (data?.ocr_raw_text && !ocrText.trim()) setOcrText(data.ocr_raw_text);
-      if (data?.detail) {
-        setError('Could not parse on the server. Showing local result.');
-        setResult(buildResult({}, {}, local));
-      } else if (data?.id || data?.processed_data) {
-        let parsed: any = {};
-        if (data.processed_data) {
-          try { parsed = typeof data.processed_data === 'string' ? JSON.parse(data.processed_data) : data.processed_data; } catch { parsed = {}; }
-        }
-        setResult(buildResult(parsed, data, local));
-      } else {
-        setResult(buildResult(data || {}, data, local));
-      }
-    } catch {
-      setError('Backend unreachable. Showing local parse result.');
-      setResult(buildResult({}, {}, local));
-    } finally {
-      setParsing(false);
-    }
-  };
-
-  const handleSaveTransaction = async () => {
-    if (!result) return;
-    try {
-      await createTransaction({
-        merchant: result.merchant,
-        amount: result.total,
-        transaction_type: 'expense',
-        category_id: null,
-        description: 'From Receipt Scanner',
-        transaction_date: result.date ?? new Date().toISOString().slice(0, 10),
-        payment_method: 'other',
-      } as any);
-      setSaved(true);
-    } catch {
-      setSaved(true); // Optimistic
-    }
-  };
-
-  const clearAll = () => {
-    setOcrText(''); setResult(null); setError(''); setActivePreset(null); setUploadedFile(null); setSelectedFile(null); setSaved(false);
-  };
+  const reset = () => { setReceipt(null); setFile(null); setPreview(''); setText(''); };
 
   return (
-    <div>
-      <div className="page-header">
-        <h1 className="page-greeting">Receipt Scanner</h1>
-        <p className="page-subtitle">Upload a receipt image or use a preset to auto-extract items and categorize your spend.</p>
-      </div>
-
+    <>
+      <PageHeader title="Receipt scanner" subtitle="Scan, check the details, then save it as an expense" />
       <div className="scanner-layout">
-        {/* LEFT PANEL */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          {/* Upload Zone */}
-          <div
-            className="upload-zone"
-            onDragOver={e => { e.preventDefault(); setDragOver(true); }}
-            onDragLeave={() => setDragOver(false)}
-            onDrop={handleDrop}
-            onClick={() => fileInputRef.current?.click()}
-            style={{ borderColor: dragOver ? 'var(--accent)' : uploadedFile ? 'var(--accent)' : undefined, background: dragOver ? 'var(--accent-light)' : uploadedFile ? '#d1fae5' : undefined, cursor: 'pointer' }}
-          >
-            <input
-              ref={fileInputRef}
-              type="file"
-              accept="image/*,.pdf,.txt"
-              style={{ display: 'none' }}
-              onChange={handleFileInput}
-            />
-            {uploadedFile ? (
-              <>
-                <FileText size={32} style={{ color: 'var(--accent)', margin: '0 auto 12px', display: 'block' }} />
-                <div style={{ fontSize: 14, fontWeight: 700, color: 'var(--accent)', marginBottom: 4 }}>{uploadedFile}</div>
-                <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>Click to change file</div>
-              </>
-            ) : (
-              <>
-                <Upload size={32} style={{ color: 'var(--accent)', margin: '0 auto 12px', display: 'block' }} />
-                <div style={{ fontSize: 14, fontWeight: 600, color: 'var(--text-primary)', marginBottom: 4 }}>
-                  Drop receipt image here or <span style={{ color: 'var(--accent)', textDecoration: 'underline' }}>browse files</span>
-                </div>
-                <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>JPG, PNG, PDF · Max 10 MB</div>
-              </>
-            )}
-          </div>
-
-          {/* Quick Presets */}
+        <div className="stack">
+          <button type="button" className={`upload-zone ${dragging || file ? 'active' : ''}`} onClick={() => input.current?.click()}
+            onDragOver={e => { e.preventDefault(); setDragging(true); }} onDragLeave={() => setDragging(false)}
+            onDrop={e => { e.preventDefault(); setDragging(false); choose(e.dataTransfer.files[0]); }}>
+            {preview ? <img src={preview} alt="Selected receipt" /> : <Upload size={28} aria-hidden />}
+            <strong>{file ? file.name : 'Choose a receipt or drop it here'}</strong><span className="hint">JPG, PNG, WebP or PDF, up to 8 MB</span>
+          </button>
+          <input ref={input} type="file" accept="image/*,application/pdf" hidden onChange={e => { choose(e.target.files?.[0]); e.target.value = ''; }} />
           <div className="card">
-            <div className="card-header">
-              <span className="card-title">Sample receipts</span>
-            </div>
-            <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-              {SAMPLE_RECEIPTS.map(s => (
-                <button
-                  key={s.label}
-                  onClick={() => handleSample(s)}
-                  style={{
-                    display: 'flex', alignItems: 'center', gap: 10,
-                    padding: '10px 14px', borderRadius: 9, border: '1px solid',
-                    borderColor: activePreset === s.label ? 'var(--accent)' : 'var(--border)',
-                    background: activePreset === s.label ? 'var(--accent-light)' : 'var(--bg-card)',
-                    cursor: 'pointer', fontSize: 13.5, fontWeight: 600,
-                    color: activePreset === s.label ? 'var(--accent)' : 'var(--text-secondary)',
-                    fontFamily: 'var(--font)', transition: 'all 0.15s'
-                  }}
-                >
-                  {s.label}
-                  {activePreset === s.label && <span style={{ marginLeft: 'auto', fontSize: 11, background: 'var(--accent)', color: 'white', padding: '2px 6px', borderRadius: 99 }}>Active</span>}
-                </button>
-              ))}
-            </div>
+            <div className="card-header"><h2 className="card-title">Or paste the text</h2><button className="card-action" onClick={() => { setText(SAMPLE); setFile(null); setPreview(''); }}>Use a sample</button></div>
+            <textarea className="form-input mono" aria-label="Receipt text" rows={6} maxLength={20000} value={text} onChange={e => { setText(e.target.value); setFile(null); setPreview(''); }} />
           </div>
-
-          {/* Text Input */}
-          <div className="card">
-            <div className="card-header">
-              <span className="card-title">Receipt text</span>
-              {ocrText && <button onClick={clearAll} style={{ background: 'none', border: 'none', cursor: 'pointer', color: 'var(--text-muted)' }}><X size={14} /></button>}
-            </div>
-            <textarea
-              rows={7}
-              className="form-input"
-              style={{ resize: 'vertical', fontFamily: 'monospace', fontSize: 12.5, lineHeight: 1.6 }}
-              placeholder="Select a preset above, drop an image file, or type / paste receipt text here..."
-              value={ocrText}
-              onChange={e => { setOcrText(e.target.value); setResult(null); setError(''); setSaved(false); setActivePreset(null); }}
-            />
-            {error && (
-              <div style={{ marginTop: 8, fontSize: 12, color: '#92400e', background: '#fffbeb', padding: '8px 12px', borderRadius: 8, border: '1px solid #fde68a' }}>
-                ⚠️ {error}
-              </div>
-            )}
-            <div style={{ marginTop: 12 }}>
-              <button
-                className="btn btn-primary"
-                onClick={handleParse}
-                disabled={(!ocrText.trim() && !selectedFile) || parsing}
-                style={{ width: '100%', justifyContent: 'center' }}
-              >
-                {parsing
-                  ? <><span className="spinner" style={{ width: 16, height: 16, borderWidth: 2 }} /> Parsing with AI...</>
-                  : <><Sparkles size={15} /> Extract & Categorize</>}
-              </button>
-            </div>
-          </div>
+          {error && <div className="notice bad" role="alert">{error}</div>}
+          <button className="btn btn-primary" disabled={busy || (!file && !text.trim())} onClick={scan}>{busy ? <><span className="spinner small" /> Reading…</> : <><ScanLine size={15} /> Scan receipt</>}</button>
         </div>
 
-        {/* RIGHT PANEL — Results */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 16 }}>
-          {result ? (
-            <>
-              <div className="card">
-                <div className="card-header">
-                  <span className="card-title" style={{ display: 'flex', alignItems: 'center', gap: 6 }}>
-                    <CheckCircle size={16} color="var(--accent)" /> Extracted Successfully
-                  </span>
-                  {saved && <span className="badge" style={{ background: '#d1fae5', color: '#059669' }}>Saved</span>}
+        <div className="stack">
+          {receipt ? <Review key={receipt.id} receipt={receipt} onDone={() => { toast('Saved to your transactions'); reset(); }} /> : (
+            <section className="card">
+              <div className="card-header"><h2 className="card-title">Recent scans</h2></div>
+              {!history ? <Loading error={historyError} retry={reload} /> : history.length ? history.map(r => (
+                <div key={r.id} className="list-row">
+                  <div className="grow"><strong>{r.parsed.merchant}</strong><div className="hint">{shortDate(r.created_at)} · {r.parsed.items.length} items</div></div><strong>{money(r.parsed.total)}</strong>
+                  {r.status === 'saved' ? <span className="badge ok">Saved</span> : <button className="btn btn-secondary small" onClick={() => setReceipt(r)}>Review</button>}
+                  <button className="icon-btn" aria-label={`Delete scan from ${r.parsed.merchant}`} onClick={() => api.deleteReceipt(r.id).catch(e => toast(message(e), 'error'))}><Trash2 size={14} /></button>
                 </div>
-
-                {/* Summary table */}
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 0, marginBottom: 16 }}>
-                  {[
-                    { k: 'Merchant', v: result.merchant ?? '—' },
-                    { k: 'Date', v: result.date ?? result.transaction_date ?? '—' },
-                    { k: 'Total', v: `₹${Number(result.total ?? 0).toLocaleString('en-IN', { minimumFractionDigits: 2 })}` },
-                    { k: 'Category', v: result.category ?? '—' },
-                    { k: 'Currency', v: result.currency ?? 'INR' },
-                  ].map(r => (
-                    <div key={r.k} style={{ display: 'flex', justifyContent: 'space-between', fontSize: 13, padding: '8px 0', borderBottom: '1px solid var(--border-light)' }}>
-                      <span style={{ color: 'var(--text-muted)' }}>{r.k}</span>
-                      <span style={{ fontWeight: 600 }}>{r.v}</span>
-                    </div>
-                  ))}
-                </div>
-
-                {/* Line Items */}
-                {result.items && result.items.length > 0 && (
-                  <>
-                    <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 10 }}>Line Items</div>
-                    <div className="table-wrap" style={{ margin: '0 -20px', padding: '0 20px' }}>
-                      <table>
-                        <thead>
-                          <tr>
-                            <th>Item</th>
-                            <th style={{ textAlign: 'center' }}>Qty</th>
-                            <th>Category</th>
-                            <th style={{ textAlign: 'right' }}>Price</th>
-                          </tr>
-                        </thead>
-                        <tbody>
-                          {result.items.map((item: any, i: number) => (
-                            <tr key={i}>
-                              <td style={{ fontWeight: 600 }}>{item.item ?? item.name}</td>
-                              <td style={{ textAlign: 'center', color: 'var(--text-muted)' }}>{item.qty ?? item.quantity ?? 1}</td>
-                              <td><span className="badge" style={{ background: '#d1fae5', color: '#059669' }}>{item.category ?? 'Other'}</span></td>
-                              <td style={{ textAlign: 'right', fontWeight: 600 }}>₹{Number(item.price ?? item.amount ?? 0).toLocaleString('en-IN')}</td>
-                            </tr>
-                          ))}
-                        </tbody>
-                      </table>
-                    </div>
-                  </>
-                )}
-
-                <div style={{ marginTop: 16, display: 'flex', gap: 10 }}>
-                  <button
-                    className="btn btn-primary"
-                    style={{ flex: 1, justifyContent: 'center' }}
-                    onClick={handleSaveTransaction}
-                    disabled={saved}
-                  >
-                    {saved ? 'Saved to Transactions' : 'Save to Transactions'}
-                  </button>
-                  <button className="btn btn-secondary" onClick={clearAll}><X size={14} /></button>
-                </div>
-              </div>
-
-              {/* Raw JSON */}
-              <div className="card">
-                <div className="card-title" style={{ marginBottom: 10 }}>Raw API Response</div>
-                <pre style={{ background: '#1a1f36', color: '#a5f3fc', borderRadius: 8, padding: 14, fontSize: 11.5, overflowX: 'auto', lineHeight: 1.6, maxHeight: 280 }}>
-                  {JSON.stringify(result, null, 2)}
-                </pre>
-              </div>
-            </>
-          ) : (
-            <div className="card" style={{ flex: 1 }}>
-              <div className="empty-state" style={{ padding: '60px 20px' }}>
-                <div className="empty-state-title" style={{ fontSize: 16 }}>No receipt parsed yet</div>
-                <div className="empty-state-sub" style={{ maxWidth: 280, margin: '8px auto 0' }}>
-                  1. Click a preset receipt on the left<br />
-                  2. Or drop an image / type text<br />
-                  3. Hit "Extract & Categorize"
-                </div>
-              </div>
-            </div>
+              )) : <Empty icon="🧾" title="No scans yet">Scanned receipts wait here until you save them.</Empty>}
+            </section>
           )}
         </div>
       </div>
-    </div>
+    </>
+  );
+}
+
+function Review({ receipt, onDone }: { receipt: Receipt; onDone: () => void }) {
+  const p = receipt.parsed;
+  const { data: categories } = useLoad(api.categories);
+  const [form, setForm] = useState({ merchant: p.merchant, amount: p.total ? String(p.total) : '', date: p.date, category: p.category });
+  const set = (patch: Partial<typeof form>) => setForm(f => ({ ...f, ...patch }));
+  const category = categories?.find(c => c.name === form.category)?.id ?? '';
+  return (
+    <section className="card">
+      <div className="card-header"><h2 className="card-title">Check the details</h2></div>
+      {!!p.warnings.length && <div className="notice warn">{p.warnings.map(w => <div key={w}>{w}</div>)}</div>}
+      <ActionForm submit="Save expense" disabled={!categories} onSubmit={async () => {
+        await api.confirmReceipt(receipt.id, { merchant: form.merchant, amount: Number(form.amount), transaction_type: 'expense', category_id: category || undefined, transaction_date: form.date });
+        onDone();
+      }}>
+        <div className="form-row">
+          <Field label="Merchant"><input className="form-input" required maxLength={200} value={form.merchant} onChange={e => set({ merchant: e.target.value })} /></Field>
+          <Field label="Total" hint={p.tax ? `Includes ${money(p.tax)} tax` : undefined}><input className="form-input" required type="number" min="0.01" step="0.01" value={form.amount} onChange={e => set({ amount: e.target.value })} /></Field>
+        </div>
+        <div className="form-row">
+          <Field label="Date"><input className="form-input" required type="date" max={todayISO()} value={form.date} onChange={e => set({ date: e.target.value })} /></Field>
+          <Field label="Category"><CategorySelect categories={categories ?? []} value={category} onChange={id => set({ category: categories?.find(c => c.id === id)?.name ?? 'Other' })} /></Field>
+        </div>
+        {!!p.items.length && (
+          <div className="table-wrap"><table>
+            <thead><tr><th>Item</th><th className="num">Qty</th><th className="num">Price</th></tr></thead>
+            <tbody>{p.items.map((i, n) => <tr key={n}><td>{i.name}</td><td className="num">{i.quantity}</td><td className="num">{money(i.total_price)}</td></tr>)}</tbody>
+          </table></div>
+        )}
+        <details><summary className="hint">Text that was read</summary><pre className="raw">{receipt.raw_text}</pre></details>
+      </ActionForm>
+    </section>
   );
 }

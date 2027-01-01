@@ -1,395 +1,205 @@
-import { useState, useEffect } from 'react';
-import { Plus, Users, ChevronRight, RefreshCw, X, UserPlus } from 'lucide-react';
-import { fetchGroups, createGroup, fetchGroupBalances, addGroupExpense, getStoredUser } from '../services/api';
+import { useState } from 'react';
+import { ArrowLeft, Link as LinkIcon, Plus, Trash2, UserPlus, X } from 'lucide-react';
+import { api, type GroupDetail, type Payment } from '../lib/api';
+import { money, shortDate } from '../lib/format';
+import { ActionForm, Confirm, Empty, Field, Loading, Modal, PageHeader, useLoad, useToast } from '../lib/ui';
+import { Owed } from './DashboardView';
 
-const EMOJI_OPTIONS = ['🌴', '🏠', '🍽️', '🚗', '🎬', '✈️', '🎮', '💼', '🎓', '🏃', '🎉', '🍕'];
+const show = (id?: string) => { location.hash = id ? `#/groups?id=${id}` : '#/groups'; };
 
-export default function GroupsView() {
-  const [groups, setGroups] = useState<any[]>([]);
-  const [loading, setLoading] = useState(true);
-  const [showCreateModal, setShowCreateModal] = useState(false);
-  const [showExpenseModal, setShowExpenseModal] = useState(false);
-  const [selectedGroup, setSelectedGroup] = useState<any | null>(null);
-  const [balances, setBalances] = useState<any>(null);
-  const [balanceLoading, setBalanceLoading] = useState(false);
-  const [saving, setSaving] = useState(false);
-  const [toast, setToast] = useState('');
-  const currentUser = getStoredUser();
+export default function GroupsView({ inviteCode, openId }: { inviteCode: string | null; openId: string | null }) {
+  const { data: groups, error, reload } = useLoad(api.groups);
+  const [dialog, setDialog] = useState<'create' | 'join' | null>(inviteCode ? 'join' : null);
+  const open = (g: GroupDetail) => { setDialog(null); show(g.id); };
 
-  // New group form
-  const [newGroup, setNewGroup] = useState({ name: '', description: '', icon: '🌴' });
-  const [members, setMembers] = useState<string[]>(['']);
+  if (openId) return <GroupPage id={openId} onBack={() => show()} />;
+  return (
+    <>
+      <PageHeader title="Groups & splits" subtitle="Share costs and settle up with the fewest payments">
+        <button className="btn btn-secondary" onClick={() => setDialog('join')}>Join with a code</button>
+        <button className="btn btn-primary" onClick={() => setDialog('create')}><Plus size={15} /> New group</button>
+      </PageHeader>
+      {!groups ? <Loading error={error} retry={reload} /> : groups.length ? (
+        <div className="groups-grid">
+          {groups.map(g => (
+            <button key={g.id} className="group-card" onClick={() => show(g.id)}>
+              <div className="group-card-title">{g.name}</div>
+              <div className="hint">{g.description || `${g.member_count} members`}</div>
+              <div className="row between" style={{ marginTop: 16 }}><span><span className="hint">Total spent</span><br /><strong>{money(g.total_spent)}</strong></span><Owed amount={g.my_balance} /></div>
+            </button>
+          ))}
+        </div>
+      ) : <div className="card"><Empty icon="👥" title="No groups yet">Create one for a trip, a flat or a dinner. Friends don't need an account to be included.</Empty></div>}
+      {dialog === 'create' && <CreateGroup onClose={() => setDialog(null)} onDone={open} />}
+      {dialog === 'join' && <JoinGroup initial={inviteCode ?? ''} onClose={() => { setDialog(null); if (inviteCode) show(); }} onDone={open} />}
+    </>
+  );
+}
 
-  // Expense form
-  const [expense, setExpense] = useState({ description: '', amount: '', paid_by_name: currentUser?.full_name ?? 'You' });
+function CreateGroup({ onClose, onDone }: { onClose: () => void; onDone: (g: GroupDetail) => void }) {
+  const [name, setName] = useState('');
+  const [description, setDescription] = useState('');
+  const [members, setMembers] = useState(['', '']);
+  return (
+    <Modal title="New group" onClose={onClose}>
+      <ActionForm submit="Create group" onCancel={onClose}
+        onSubmit={async () => onDone(await api.createGroup({ name, description: description || undefined, member_names: members.map(m => m.trim()).filter(Boolean) }))}>
+        <Field label="Name"><input className="form-input" required autoFocus maxLength={100} placeholder="e.g. Goa Trip" value={name} onChange={e => setName(e.target.value)} /></Field>
+        <Field label="Description (optional)"><input className="form-input" maxLength={500} value={description} onChange={e => setDescription(e.target.value)} /></Field>
+        <div className="form-label">Other members (you're already included)</div>
+        <div className="stack tight">
+          {members.map((m, i) => (
+            <div key={i} className="row">
+              <input className="form-input" aria-label={`Member ${i + 1}`} maxLength={100} placeholder="Name" value={m} onChange={e => setMembers(ms => ms.map((x, j) => j === i ? e.target.value : x))} />
+              <button type="button" className="icon-btn" aria-label={`Remove member ${i + 1}`} onClick={() => setMembers(ms => ms.filter((_, j) => j !== i))}><X size={15} /></button>
+            </div>
+          ))}
+          <button type="button" className="btn btn-secondary" onClick={() => setMembers(ms => [...ms, ''])}><UserPlus size={14} /> Add another</button>
+        </div>
+      </ActionForm>
+    </Modal>
+  );
+}
 
-  const showToast = (msg: string) => { setToast(msg); setTimeout(() => setToast(''), 3000); };
+function JoinGroup({ initial, onClose, onDone }: { initial: string; onClose: () => void; onDone: (g: GroupDetail) => void }) {
+  const [code, setCode] = useState(initial);
+  const [preview, setPreview] = useState<Awaited<ReturnType<typeof api.previewInvite>> | null>(null);
+  const [seat, setSeat] = useState('');
+  return (
+    <Modal title={preview ? `Join ${preview.group_name}` : 'Join a group'} onClose={onClose}>
+      {!preview ? (
+        <ActionForm key="code" submit="Continue" onCancel={onClose} onSubmit={async () => setPreview(await api.previewInvite(code.trim()))}>
+          <Field label="Invite code"><input className="form-input" required autoFocus value={code} onChange={e => setCode(e.target.value)} /></Field>
+        </ActionForm>
+      ) : preview.already_member ? <p>You're already in this group.</p> : (
+        <ActionForm key="seat" submit="Join group" onCancel={onClose} onSubmit={async () => onDone(await api.joinGroup(code.trim(), seat || undefined))}>
+          <Field label="Which member are you?" hint="Picking your name links you to the expenses already added for you.">
+            <select className="form-select" value={seat} onChange={e => setSeat(e.target.value)}>
+              <option value="">I'm not listed, add me</option>{preview.open_seats.map(m => <option key={m.id} value={m.id}>{m.name}</option>)}
+            </select>
+          </Field>
+        </ActionForm>
+      )}
+    </Modal>
+  );
+}
 
-  const loadGroups = async () => {
-    setLoading(true);
-    try {
-      const data = await fetchGroups();
-      setGroups(Array.isArray(data) ? data : []);
-    } catch { setGroups([]); }
-    finally { setLoading(false); }
+function GroupPage({ id, onBack }: { id: string; onBack: () => void }) {
+  const toast = useToast();
+  const { data: g, error, reload } = useLoad(() => api.group(id), id);
+  const [dialog, setDialog] = useState<'expense' | 'member' | 'delete' | null>(null);
+  const [settling, setSettling] = useState<Payment | null>(null);
+  const [removing, setRemoving] = useState<GroupDetail['expenses'][number] | null>(null);
+  const [name, setName] = useState('');
+  if (!g) return <><button className="btn btn-secondary" onClick={onBack}><ArrowLeft size={14} /> Groups</button><Loading error={error} retry={reload} /></>;
+  const names = Object.fromEntries(g.members.map(m => [m.id, m.id === g.my_member_id ? 'You' : m.name]));
+
+  const copyInvite = async () => {
+    const link = `${location.origin}/#/groups?join=${g.invite_code}`;
+    try { await navigator.clipboard.writeText(link); toast('Invite link copied'); } catch { prompt('Copy this invite link:', link); }
   };
-
-  useEffect(() => {
-    loadGroups();
-    // Listen for global "new group" event from topbar + button
-    const handler = () => setShowCreateModal(true);
-    document.addEventListener('sw:add-group', handler);
-    return () => document.removeEventListener('sw:add-group', handler);
-  }, []);
-
-  const handleSelectGroup = async (g: any) => {
-    setSelectedGroup(g);
-    setBalanceLoading(true);
-    try {
-      const b = await fetchGroupBalances(g.id);
-      setBalances(b);
-    } catch { setBalances(null); }
-    finally { setBalanceLoading(false); }
-  };
-
-  const handleCreate = async () => {
-    if (!newGroup.name.trim()) return showToast('Please enter a group name.');
-    setSaving(true);
-    try {
-      const validMembers = members.filter(m => m.trim());
-      const g = await createGroup({
-        name: newGroup.icon + ' ' + newGroup.name,
-        description: newGroup.description,
-        member_names: validMembers
-      } as any);
-      if (g.id) {
-        setGroups(prev => [g, ...prev]);
-        setShowCreateModal(false);
-        setNewGroup({ name: '', description: '', icon: '🌴' });
-        setMembers(['']);
-        showToast('✅ Group created!');
-      } else {
-        showToast('❌ ' + (g.detail || 'Could not create group.'));
-      }
-    } catch { showToast('❌ Failed to connect to backend.'); }
-    finally { setSaving(false); }
-  };
-
-  const handleAddExpense = async () => {
-    if (!selectedGroup) return;
-    if (!expense.description.trim() || !expense.amount) return showToast('Please fill all fields.');
-    setSaving(true);
-    try {
-      // Get members for equal split
-      const groupMembers = selectedGroup.members ?? [];
-      const amt = parseFloat(expense.amount);
-      const splitPerPerson = groupMembers.length > 0 ? amt / groupMembers.length : amt;
-
-      await addGroupExpense(selectedGroup.id, {
-        description: expense.description,
-        amount: amt,
-        paid_by_name: expense.paid_by_name,
-        paid_by: currentUser?.id ?? 'demo_user_id_123',
-        splits: groupMembers.map((m: any) => ({
-          user_id: m.user_id,
-          user_name: m.member_name,
-          amount_owed: splitPerPerson,
-        }))
-      } as any);
-      showToast('✅ Expense added!');
-      setShowExpenseModal(false);
-      setExpense({ description: '', amount: '', paid_by_name: currentUser?.full_name ?? 'You' });
-      // Reload balances
-      const b = await fetchGroupBalances(selectedGroup.id);
-      setBalances(b);
-    } catch { showToast('❌ Failed to add expense.'); }
-    finally { setSaving(false); }
-  };
-
-  const addMemberField = () => setMembers(m => [...m, '']);
-  const removeMember = (i: number) => setMembers(m => m.filter((_, idx) => idx !== i));
-  const updateMember = (i: number, v: string) => setMembers(m => m.map((x, idx) => idx === i ? v : x));
 
   return (
-    <div>
-      {toast && (
-        <div style={{ position: 'fixed', top: 20, right: 20, zIndex: 9999, background: 'white', border: '1px solid var(--border)', borderRadius: 10, padding: '12px 18px', boxShadow: 'var(--shadow-md)', fontSize: 13.5, fontWeight: 600 }}>
-          {toast}
-        </div>
-      )}
+    <>
+      <button className="btn btn-secondary" style={{ marginBottom: 14 }} onClick={onBack}><ArrowLeft size={14} /> Groups</button>
+      <PageHeader title={g.name} subtitle={g.description || `${g.members.length} members`}>
+        <button className="btn btn-secondary" onClick={copyInvite}><LinkIcon size={14} /> Invite</button>
+        {g.is_owner && <button className="btn btn-secondary" aria-label="Delete group" onClick={() => setDialog('delete')}><Trash2 size={14} /></button>}
+        <button className="btn btn-primary" onClick={() => setDialog('expense')}><Plus size={15} /> Add expense</button>
+      </PageHeader>
 
-      <div className="page-header">
-        <div style={{ display: 'flex', alignItems: 'flex-start', justifyContent: 'space-between' }}>
-          <div>
-            <h1 className="page-greeting">Groups & Splits 👥</h1>
-            <p className="page-subtitle">Create groups, add members, split expenses and track who owes what.</p>
-          </div>
-          <div style={{ display: 'flex', gap: 8 }}>
-            <button className="btn btn-secondary" onClick={loadGroups}><RefreshCw size={14} /></button>
-            <button className="btn btn-primary" onClick={() => setShowCreateModal(true)}><Plus size={15} /> New Group</button>
-          </div>
-        </div>
+      <div className="dashboard-grid">
+        <section className="card">
+          <div className="card-header"><h2 className="card-title">Members</h2><button className="card-action" onClick={() => setDialog('member')}>Add</button></div>
+          {g.members.map(m => {
+            const b = g.balances[m.id];
+            return (
+              <div key={m.id} className="list-row"><div className="grow"><strong>{names[m.id]}</strong>{!m.user_id && <span className="hint"> · not joined yet</span>}</div>
+                {b ? <span><span className="muted">{b > 0 ? 'gets back' : 'owes'}</span> <strong className={b > 0 ? 'good' : 'bad'}>{money(Math.abs(b))}</strong></span> : <span className="muted">settled</span>}
+              </div>
+            );
+          })}
+        </section>
+        <section className="card">
+          <div className="card-header"><h2 className="card-title">To settle up</h2></div>
+          {g.suggested.length ? g.suggested.map(p => (
+            <div key={p.payer_id + p.payee_id} className="list-row">
+              <div className="grow">{names[p.payer_id]} → {names[p.payee_id]}</div><strong>{money(p.amount)}</strong>
+              <button className="btn btn-primary small" onClick={() => setSettling(p)}>Mark paid</button>
+            </div>
+          )) : <Empty icon="✅" title="All settled up" />}
+        </section>
       </div>
 
-      {loading ? (
-        <div style={{ textAlign: 'center', padding: 60 }}>
-          <span className="spinner" style={{ width: 30, height: 30, borderWidth: 3 }} />
-          <div style={{ marginTop: 12, color: 'var(--text-muted)' }}>Loading groups...</div>
-        </div>
-      ) : groups.length === 0 ? (
-        <div className="card">
-          <div className="empty-state" style={{ padding: '60px 20px' }}>
-            <div className="empty-state-icon">👥</div>
-            <div className="empty-state-title">No groups yet</div>
-            <div className="empty-state-sub">Create a group, add members, and start splitting expenses fairly.</div>
-            <button className="btn btn-primary" style={{ margin: '16px auto 0', display: 'flex' }} onClick={() => setShowCreateModal(true)}>
-              <Plus size={14} /> Create Your First Group
-            </button>
+      <section className="card">
+        <div className="card-header"><h2 className="card-title">Activity</h2></div>
+        {!g.expenses.length && !g.settlements.length && <Empty icon="🧾" title="No expenses yet" />}
+        {[...g.expenses.map(e => ({ at: e.created_at, e })), ...g.settlements.map(s => ({ at: s.settled_at, s }))].sort((a, b) => b.at.localeCompare(a.at)).map(row => 'e' in row ? (
+          <div key={row.e.id} className="list-row">
+            <div className="grow"><strong>{row.e.description}</strong><div className="hint">{names[row.e.paid_by]} paid · {shortDate(row.at)} · {row.e.splits.map(s => `${names[s.member_id]} ${money(s.amount_owed)}`).join(', ')}</div></div>
+            <strong>{money(row.e.amount)}</strong>
+            <button className="icon-btn" aria-label={`Delete ${row.e.description}`} onClick={() => setRemoving(row.e)}><Trash2 size={14} /></button>
           </div>
+        ) : (
+          <div key={row.s.id} className="list-row"><div className="grow">{names[row.s.payer_id]} paid {names[row.s.payee_id]}<div className="hint">Settlement · {shortDate(row.at)}</div></div><strong className="good">{money(row.s.amount)}</strong></div>
+        ))}
+      </section>
+
+      {dialog === 'expense' && <AddExpense group={g} names={names} onClose={() => setDialog(null)} />}
+      {dialog === 'member' && (
+        <Modal title="Add a member" onClose={() => setDialog(null)}>
+          <ActionForm submit="Add" onCancel={() => setDialog(null)} onSubmit={async () => { await api.addMember(id, name); setName(''); setDialog(null); }}>
+            <Field label="Name" hint="They can link their own account later with the invite link."><input className="form-input" required autoFocus maxLength={100} value={name} onChange={e => setName(e.target.value)} /></Field>
+          </ActionForm>
+        </Modal>
+      )}
+      {dialog === 'delete' && <Confirm title={`Delete ${g.name}?`} text="This removes the group and its expenses for every member." submit="Delete group"
+        onConfirm={async () => { await api.deleteGroup(id); onBack(); }} onClose={() => setDialog(null)} />}
+      {removing && <Confirm title="Delete this expense?" text={`${removing.description}, ${money(removing.amount)}. Everyone's balance will change.`} submit="Delete"
+        onConfirm={() => api.deleteGroupExpense(id, removing.id)} onClose={() => setRemoving(null)} />}
+      {settling && (
+        <Modal title="Record this payment?" onClose={() => setSettling(null)}>
+          <ActionForm submit="Record payment" onCancel={() => setSettling(null)} onSubmit={async () => { await api.settle(id, settling); setSettling(null); toast('Payment recorded'); }}>
+            <p>{names[settling.payer_id]} paid {names[settling.payee_id]} <strong>{money(settling.amount)}</strong>.</p><p className="hint">SpendWise only keeps the record. It doesn't move any money.</p>
+          </ActionForm>
+        </Modal>
+      )}
+    </>
+  );
+}
+
+function AddExpense({ group, names, onClose }: { group: GroupDetail; names: Record<string, string>; onClose: () => void }) {
+  const [description, setDescription] = useState('');
+  const [amount, setAmount] = useState('');
+  const [paidBy, setPaidBy] = useState(group.my_member_id);
+  const [custom, setCustom] = useState(false);
+  const [shares, setShares] = useState<Record<string, string>>({});
+  const left = Math.round(Number(amount) * 100) - group.members.reduce((a, m) => a + Math.round(Number(shares[m.id] || 0) * 100), 0);
+  const splits = custom ? group.members.map(m => ({ member_id: m.id, amount_owed: Number(shares[m.id] || 0) })).filter(s => s.amount_owed > 0) : [];
+
+  return (
+    <Modal title="Add expense" onClose={onClose}>
+      <ActionForm submit="Add expense" onCancel={onClose} disabled={custom && left !== 0}
+        onSubmit={async () => { await api.addGroupExpense(group.id, { description, amount: Number(amount), paid_by: paidBy, splits }); onClose(); }}>
+        <Field label="What was it for?"><input className="form-input" required autoFocus maxLength={200} placeholder="e.g. Dinner" value={description} onChange={e => setDescription(e.target.value)} /></Field>
+        <div className="form-row">
+          <Field label="Amount"><input className="form-input" required type="number" inputMode="decimal" min="0.01" step="0.01" value={amount} onChange={e => setAmount(e.target.value)} /></Field>
+          <Field label="Paid by"><select className="form-select" value={paidBy} onChange={e => setPaidBy(e.target.value)}>{group.members.map(m => <option key={m.id} value={m.id}>{names[m.id]}</option>)}</select></Field>
         </div>
-      ) : (
-        <>
-          <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 14, marginBottom: 24 }}>
-            <div className="card" style={{ padding: '14px 16px' }}>
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>Total Groups</div>
-              <div style={{ fontSize: 22, fontWeight: 700 }}>{groups.length}</div>
-            </div>
-            <div className="card" style={{ padding: '14px 16px' }}>
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>Active</div>
-              <div style={{ fontSize: 22, fontWeight: 700, color: 'var(--accent)' }}>{groups.length}</div>
-            </div>
-            <div className="card" style={{ padding: '14px 16px' }}>
-              <div style={{ fontSize: 11.5, color: 'var(--text-muted)', marginBottom: 4 }}>Click a group to see balances</div>
-              <div style={{ fontSize: 13, fontWeight: 600, color: 'var(--text-secondary)' }}>→ View Details</div>
-            </div>
-          </div>
-
-          <div className="groups-grid">
-            {groups.map(g => (
-              <div key={g.id} className="group-card" onClick={() => handleSelectGroup(g)}>
-                <div className="group-card-header">
-                  <div className="group-avatar" style={{ background: '#d1fae5', fontSize: 24 }}>
-                    {g.name?.match(/\p{Emoji}/u)?.[0] ?? '👥'}
-                  </div>
-                  <div style={{ flex: 1 }}>
-                    <div className="group-card-title">{g.name}</div>
-                    {g.description && <div className="group-card-member-count">{g.description}</div>}
-                    <div className="group-card-member-count">
-                      <Users size={11} style={{ display: 'inline', marginRight: 3 }} />
-                      {g.members?.length ?? 1} member{(g.members?.length ?? 1) !== 1 ? 's' : ''}
-                    </div>
-                  </div>
-                  <span className="badge" style={{ background: '#d1fae5', color: '#059669' }}>Active</span>
-                </div>
-
-                {g.members && g.members.length > 0 && (
-                  <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 10 }}>
-                    {g.members.map((m: any) => (
-                      <span key={m.user_id} className="badge" style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)', fontSize: 11 }}>
-                        {m.member_name}
-                      </span>
-                    ))}
-                  </div>
-                )}
-
-                <div style={{ borderTop: '1px solid var(--border-light)', paddingTop: 10, display: 'flex', justifyContent: 'space-between', alignItems: 'center' }}>
-                  <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-                    {g.created_at ? new Date(g.created_at).toLocaleDateString('en-IN') : 'Recently created'}
-                  </div>
-                  <button className="btn btn-secondary" style={{ fontSize: 11.5, padding: '5px 10px', display: 'flex', alignItems: 'center', gap: 4 }}>
-                    Details <ChevronRight size={12} />
-                  </button>
-                </div>
-              </div>
+        <div className="card-tabs block">
+          <button type="button" aria-pressed={!custom} className={`card-tab ${custom ? '' : 'active'}`} onClick={() => setCustom(false)}>Split equally</button>
+          <button type="button" aria-pressed={custom} className={`card-tab ${custom ? 'active' : ''}`} onClick={() => setCustom(true)}>Custom amounts</button>
+        </div>
+        {custom ? (
+          <div className="stack tight">
+            {group.members.map(m => (
+              <label key={m.id} className="row between"><span>{names[m.id]}</span>
+                <input className="form-input" style={{ maxWidth: 140 }} type="number" inputMode="decimal" min="0" step="0.01" placeholder="0" value={shares[m.id] ?? ''} onChange={e => setShares(s => ({ ...s, [m.id]: e.target.value }))} /></label>
             ))}
+            <div className={`hint ${left ? 'bad' : ''}`}>{left ? `${money(Math.abs(left) / 100)} ${left > 0 ? 'left to assign' : 'too much assigned'}` : 'Adds up to the total'}</div>
           </div>
-        </>
-      )}
-
-      {/* Group Detail Modal */}
-      {selectedGroup && (
-        <div className="modal-overlay" onClick={() => { setSelectedGroup(null); setBalances(null); }}>
-          <div className="modal" style={{ maxWidth: 560 }} onClick={e => e.stopPropagation()}>
-            <div style={{ display: 'flex', alignItems: 'center', gap: 12, marginBottom: 20 }}>
-              <div style={{ width: 44, height: 44, borderRadius: 12, background: '#d1fae5', display: 'flex', alignItems: 'center', justifyContent: 'center', fontSize: 24 }}>
-                {selectedGroup.name?.match(/\p{Emoji}/u)?.[0] ?? '👥'}
-              </div>
-              <div style={{ flex: 1 }}>
-                <div className="modal-title" style={{ marginBottom: 2 }}>{selectedGroup.name}</div>
-                <div style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>{selectedGroup.description || 'Group expense tracker'}</div>
-              </div>
-            </div>
-
-            {/* Members */}
-            <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>Members</div>
-            <div style={{ display: 'flex', gap: 6, flexWrap: 'wrap', marginBottom: 16 }}>
-              {(selectedGroup.members ?? []).map((m: any) => (
-                <span key={m.user_id} className="badge" style={{ background: 'var(--bg-input)', color: 'var(--text-secondary)', padding: '5px 12px', fontSize: 12 }}>
-                  👤 {m.member_name}
-                </span>
-              ))}
-              {(!selectedGroup.members || selectedGroup.members.length === 0) && (
-                <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>No members found</span>
-              )}
-            </div>
-
-            {/* Balances */}
-            {balanceLoading ? (
-              <div style={{ textAlign: 'center', padding: '20px 0' }}>
-                <span className="spinner" />
-                <div style={{ fontSize: 12.5, color: 'var(--text-muted)', marginTop: 8 }}>Computing settlements...</div>
-              </div>
-            ) : Array.isArray(balances) && balances.length > 0 ? (
-              <>
-                <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 8 }}>Suggested Settlements</div>
-                <div style={{ display: 'flex', flexDirection: 'column', gap: 8, marginBottom: 16 }}>
-                  {balances.map((s: any, i: number) => (
-                    <div key={i} style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', padding: '10px 14px', borderRadius: 8, background: '#fef2f2', border: '1px solid #fecaca' }}>
-                      <span style={{ fontSize: 13, fontWeight: 600 }}>{s.payer_name ?? s.from_name} → {s.payee_name ?? s.to_name}</span>
-                      <div style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                        <span style={{ fontSize: 14, fontWeight: 700, color: 'var(--red)' }}>₹{Number(s.amount).toLocaleString('en-IN')}</span>
-                        <button className="btn btn-primary" style={{ padding: '4px 10px', fontSize: 11 }}>Settle</button>
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              </>
-            ) : (
-              <div style={{ textAlign: 'center', padding: '12px 0', color: 'var(--accent)', fontWeight: 600, fontSize: 13, marginBottom: 12 }}>
-                ✅ All settled up! No pending balances.
-              </div>
-            )}
-
-            <div className="modal-actions">
-              <button className="btn btn-secondary" onClick={() => { setSelectedGroup(null); setBalances(null); }}>Close</button>
-              <button className="btn btn-primary" onClick={() => setShowExpenseModal(true)}>
-                <Plus size={14} /> Add Expense
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Add Expense Modal */}
-      {showExpenseModal && selectedGroup && (
-        <div className="modal-overlay" onClick={() => setShowExpenseModal(false)}>
-          <div className="modal" onClick={e => e.stopPropagation()}>
-            <div className="modal-title">Add Group Expense</div>
-            <div style={{ fontSize: 13, color: 'var(--text-muted)', marginBottom: 16 }}>
-              This expense will be split equally among all {selectedGroup.members?.length ?? 1} member(s).
-            </div>
-            <div className="form-group">
-              <label className="form-label">Description *</label>
-              <input className="form-input" placeholder="e.g. Hotel booking, Dinner" value={expense.description}
-                onChange={e => setExpense(x => ({ ...x, description: e.target.value }))} />
-            </div>
-            <div className="form-row">
-              <div className="form-group">
-                <label className="form-label">Total Amount (₹) *</label>
-                <input className="form-input" type="number" min="0" step="0.01" placeholder="0.00" value={expense.amount}
-                  onChange={e => setExpense(x => ({ ...x, amount: e.target.value }))} />
-              </div>
-              <div className="form-group">
-                <label className="form-label">Paid By</label>
-                <select className="form-select" value={expense.paid_by_name}
-                  onChange={e => setExpense(x => ({ ...x, paid_by_name: e.target.value }))}>
-                  {(selectedGroup.members ?? []).map((m: any) => (
-                    <option key={m.user_id} value={m.member_name}>{m.member_name}</option>
-                  ))}
-                </select>
-              </div>
-            </div>
-            {expense.amount && selectedGroup.members?.length > 0 && (
-              <div style={{ padding: '10px 14px', background: 'var(--bg-input)', borderRadius: 8, fontSize: 12.5, color: 'var(--text-secondary)', marginBottom: 8 }}>
-                Each person pays: <strong>₹{(parseFloat(expense.amount) / selectedGroup.members.length).toFixed(2)}</strong>
-              </div>
-            )}
-            <div className="modal-actions">
-              <button className="btn btn-secondary" onClick={() => setShowExpenseModal(false)}>Cancel</button>
-              <button className="btn btn-primary" onClick={handleAddExpense} disabled={saving}>
-                {saving ? <span className="spinner" style={{ width: 14, height: 14, borderWidth: 2 }} /> : null}
-                Add Expense
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-
-      {/* Create Group Modal */}
-      {showCreateModal && (
-        <div className="modal-overlay" onClick={() => setShowCreateModal(false)}>
-          <div className="modal" style={{ maxWidth: 520 }} onClick={e => e.stopPropagation()}>
-            <div className="modal-title">Create New Group</div>
-
-            <div className="form-group">
-              <label className="form-label">Group Name *</label>
-              <input className="form-input" placeholder="e.g. Goa Trip" value={newGroup.name}
-                onChange={e => setNewGroup(g => ({ ...g, name: e.target.value }))} />
-            </div>
-
-            <div className="form-group">
-              <label className="form-label">Description</label>
-              <input className="form-input" placeholder="Optional description" value={newGroup.description}
-                onChange={e => setNewGroup(g => ({ ...g, description: e.target.value }))} />
-            </div>
-
-            <div className="form-group">
-              <label className="form-label">Group Icon</label>
-              <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap' }}>
-                {EMOJI_OPTIONS.map(em => (
-                  <button key={em} onClick={() => setNewGroup(g => ({ ...g, icon: em }))}
-                    style={{ width: 36, height: 36, borderRadius: 8, fontSize: 20, border: `2px solid ${newGroup.icon === em ? 'var(--accent)' : 'var(--border)'}`, background: newGroup.icon === em ? 'var(--accent-light)' : 'white', cursor: 'pointer' }}>
-                    {em}
-                  </button>
-                ))}
-              </div>
-            </div>
-
-            {/* Members */}
-            <div className="form-group">
-              <label className="form-label" style={{ marginBottom: 8 }}>
-                Group Members <span style={{ color: 'var(--text-muted)', fontWeight: 400 }}>(You are added automatically)</span>
-              </label>
-              <div style={{ display: 'flex', flexDirection: 'column', gap: 8 }}>
-                {/* Current user chip */}
-                <div style={{ display: 'flex', alignItems: 'center', gap: 8, padding: '8px 12px', background: 'var(--accent-light)', borderRadius: 8, border: '1px solid #a7f3d0' }}>
-                  <span style={{ fontSize: 14 }}>👤</span>
-                  <span style={{ fontSize: 13, fontWeight: 600, color: 'var(--accent)', flex: 1 }}>
-                    {currentUser?.full_name ?? 'You'} (You)
-                  </span>
-                  <span style={{ fontSize: 11, color: 'var(--accent)' }}>Admin</span>
-                </div>
-                {/* Dynamic member inputs */}
-                {members.map((m, i) => (
-                  <div key={i} style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
-                    <input
-                      className="form-input"
-                      placeholder={`Member ${i + 1} name (e.g. Rahul Verma)`}
-                      value={m}
-                      onChange={e => updateMember(i, e.target.value)}
-                      style={{ flex: 1 }}
-                    />
-                    <button onClick={() => removeMember(i)}
-                      style={{ width: 34, height: 34, borderRadius: 8, border: '1px solid var(--border)', background: 'white', cursor: 'pointer', color: 'var(--red)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                      <X size={14} />
-                    </button>
-                  </div>
-                ))}
-                <button onClick={addMemberField} className="btn btn-secondary" style={{ justifyContent: 'center' }}>
-                  <UserPlus size={14} /> Add Another Member
-                </button>
-              </div>
-            </div>
-
-            <div className="modal-actions">
-              <button className="btn btn-secondary" onClick={() => setShowCreateModal(false)}>Cancel</button>
-              <button className="btn btn-primary" onClick={handleCreate} disabled={saving}>
-                {saving ? <><span className="spinner" style={{ width: 14, height: 14, borderWidth: 2 }} /> Creating...</> : 'Create Group'}
-              </button>
-            </div>
-          </div>
-        </div>
-      )}
-    </div>
+        ) : Number(amount) > 0 && <div className="notice">About {money(Math.round(Number(amount) / group.members.length * 100) / 100)} each, between {group.members.length} people</div>}
+      </ActionForm>
+    </Modal>
   );
 }

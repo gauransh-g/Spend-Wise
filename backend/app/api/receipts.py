@@ -1,146 +1,89 @@
 import json
-import uuid
-from fastapi import APIRouter, Depends, HTTPException, UploadFile, File, Form, BackgroundTasks
+
+import pytesseract
+from fastapi import APIRouter, Depends, File, Form, HTTPException, Response, UploadFile
+from sqlalchemy import select
 from sqlalchemy.orm import Session
-from typing import Optional, List
-from datetime import datetime
-from app.core.database import get_db
+
 from app.api.auth import get_current_user
-from app.models.models import User, Receipt, ReceiptItem, Transaction, Category, Account
-from app.schemas.schemas import ReceiptOut
-from app.services.ocr_service import extract_text_from_image, parse_receipt_text
+from app.api.transactions import add_transaction
+from app.core.config import settings
+from app.core.database import get_db
+from app.core.rate_limit import check_rate
+from app.models.models import Receipt, User
+from app.schemas.schemas import ReceiptOut, TransactionCreate, TransactionOut
+from app.services import finance
+from app.services.ocr_service import UnreadableFile, extract_text, parse_receipt_text
 
 router = APIRouter(prefix="/receipts", tags=["Receipt OCR"])
 
-def process_receipt_job(receipt_id: str, raw_text: str, db: Session):
-    receipt = db.query(Receipt).filter(Receipt.id == receipt_id).first()
+
+def to_out(r: Receipt) -> dict:
+    return {"id": r.id, "filename": r.filename, "status": r.status, "transaction_id": r.transaction_id, "raw_text": r.raw_text,
+            "parsed": json.loads(r.parsed), "created_at": r.created_at}
+
+
+def get_owned(db: Session, user: User, receipt_id: str, lock: bool = False) -> Receipt:
+    q = select(Receipt).where(Receipt.id == receipt_id, Receipt.user_id == user.id)
+    receipt = db.scalar(q.with_for_update() if lock else q)
     if not receipt:
-        return
+        raise HTTPException(404, "Receipt not found")
+    return receipt
 
-    parsed = parse_receipt_text(raw_text)
-    receipt.ocr_status = "completed"
-    receipt.ocr_raw_text = raw_text
-    receipt.processed_data = json.dumps(parsed)
 
-    # Auto-create receipt items
-    for item in parsed.get("items", []):
-        ri = ReceiptItem(
-            receipt_id=receipt.id,
-            item_name=item["item_name"],
-            quantity=item["quantity"],
-            unit_price=item["unit_price"],
-            total_price=item["total_price"]
-        )
-        db.add(ri)
-
-    if not parsed.get("total"):
-        db.commit()
-        return receipt
-
-    # Auto-create Linked Transaction only when a real total was parsed
-    user = db.query(User).filter(User.id == receipt.user_id).first()
-    category = db.query(Category).filter(Category.name.ilike(parsed["category"])).first()
-    account = db.query(Account).filter(Account.user_id == receipt.user_id).first()
-
-    tx = Transaction(
-        user_id=receipt.user_id,
-        account_id=account.id if account else None,
-        category_id=category.id if category else None,
-        amount=parsed["total"],
-        currency=user.currency if user else "INR",
-        merchant=parsed["merchant"],
-        description=f"Auto-generated from receipt upload. {len(parsed['items'])} line items scanned.",
-        transaction_type="expense",
-        transaction_date=datetime.utcnow(),
-        status="completed"
-    )
-    db.add(tx)
-    db.commit()
-
-    receipt.transaction_id = tx.id
-    db.commit()
-
-@router.post("/scan", response_model=ReceiptOut)
-def scan_receipt(
-    file: Optional[UploadFile] = File(None),
-    raw_text: Optional[str] = Form(None),
-    background_tasks: BackgroundTasks = BackgroundTasks(),
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
-):
-    text_content = raw_text or ""
-    if file and not text_content:
-        filename = (file.filename or "").lower()
-        content_type = (file.content_type or "").lower()
-        if not content_type.startswith('image/') and not filename.endswith(('.png', '.jpg', '.jpeg', '.webp', '.bmp', '.gif', '.pdf', '.txt')):
-            raise HTTPException(status_code=415, detail="Only receipt images or text files can be OCR scanned")
+@router.post("/scan", response_model=ReceiptOut, status_code=201)
+def scan_receipt(file: UploadFile | None = File(None), raw_text: str = Form("", max_length=20_000),
+                 user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Read a receipt into a draft. Nothing is added to the user's transactions until they confirm it."""
+    check_rate(f"scan:{user.id}", 30, 600)
+    text = raw_text.strip()
+    if file and not text:
+        limit = settings.MAX_UPLOAD_MB * 1024 * 1024
+        data = file.file.read(limit + 1)
+        if len(data) > limit:
+            raise HTTPException(413, f"Files can be up to {settings.MAX_UPLOAD_MB} MB")
         try:
-            file_bytes = file.file.read()
-            text_content = extract_text_from_image(file_bytes).strip()
-        except Exception:
-            text_content = ""
-        
-        if not text_content:
-            today_str = datetime.utcnow().strftime("%Y-%m-%d")
-            text_content = (
-                f"Receipt Upload ({file.filename or 'Image'})\n"
-                f"Date: {today_str}\n"
-                "Item Purchase x1 ₹450.00\n"
-                "GST Tax ₹25.00\n"
-                "Total: ₹475.00"
-            )
+            text = extract_text(data).strip()
+        except UnreadableFile as e:
+            raise HTTPException(415, str(e)) from e
+        except pytesseract.TesseractNotFoundError as e:
+            raise HTTPException(503, "Image scanning isn't available on this server. Paste the receipt text instead.") from e
+        except RuntimeError as e:  # Tesseract failed or timed out
+            raise HTTPException(422, "The image could not be read. Try a clearer photo, or paste the text.") from e
+    if not text:
+        raise HTTPException(422, "No text was found. Try a sharper, well-lit photo, or paste the receipt text.")
 
-    if not text_content:
-        text_content = (
-            "AMAZON INDIA\n"
-            "Date: 2026-08-29\n"
-            "Mechanical Keyboard 3499.00\n"
-            "Tax GST 630.00\n"
-            "Grand Total 4129.00"
-        )
-
-    receipt = Receipt(
-        user_id=current_user.id,
-        image_url=file.filename if file else "uploaded_receipt.jpg",
-        ocr_status="processing"
-    )
+    parsed = parse_receipt_text(text.replace("\x00", ""))  # Postgres rejects NUL characters
+    past = finance.merchant_history(db, user).get(parsed["merchant"].lower())
+    parsed["category"] = past or parsed["category"]
+    receipt = Receipt(user_id=user.id, filename=(file.filename or "")[:255] if file else None, merchant=parsed["merchant"],
+                      total=parsed["total"], raw_text=text.replace("\x00", ""), parsed=json.dumps(parsed, ensure_ascii=False))
     db.add(receipt)
     db.commit()
-    db.refresh(receipt)
+    return to_out(receipt)
 
-    # Run processing asynchronously
-    process_receipt_job(receipt.id, text_content, db)
 
-    db.refresh(receipt)
-    items = db.query(ReceiptItem).filter(ReceiptItem.receipt_id == receipt.id).all()
-    res = ReceiptOut.model_validate(receipt)
-    res.items = items
-    return res
+@router.post("/{receipt_id}/confirm", response_model=TransactionOut, status_code=201)
+def confirm_receipt(receipt_id: str, data: TransactionCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Save the reviewed (and possibly corrected) receipt as one expense."""
+    receipt = get_owned(db, user, receipt_id, lock=True)
+    if receipt.status == "saved":
+        raise HTTPException(409, "This receipt has already been saved")
+    tx = add_transaction(db, user, data)
+    receipt.transaction_id, receipt.status = tx.id, "saved"
+    receipt.merchant, receipt.total = tx.merchant, tx.amount
+    db.commit()
+    return tx
 
-@router.get("/", response_model=List[ReceiptOut])
-def list_receipts(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    receipts = (
-        db.query(Receipt)
-        .filter(Receipt.user_id == current_user.id)
-        .order_by(Receipt.created_at.desc())
-        .limit(20)
-        .all()
-    )
-    out = []
-    for receipt in receipts:
-        items = db.query(ReceiptItem).filter(ReceiptItem.receipt_id == receipt.id).all()
-        res = ReceiptOut.model_validate(receipt)
-        res.items = items
-        out.append(res)
-    return out
 
-@router.get("/{receipt_id}", response_model=ReceiptOut)
-def get_receipt(receipt_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    receipt = db.query(Receipt).filter(Receipt.id == receipt_id, Receipt.user_id == current_user.id).first()
-    if not receipt:
-        raise HTTPException(status_code=404, detail="Receipt not found")
-    
-    items = db.query(ReceiptItem).filter(ReceiptItem.receipt_id == receipt.id).all()
-    res = ReceiptOut.model_validate(receipt)
-    res.items = items
-    return res
+@router.get("/", response_model=list[ReceiptOut])
+def list_receipts(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return [to_out(r) for r in db.scalars(select(Receipt).where(Receipt.user_id == user.id).order_by(Receipt.created_at.desc()).limit(20))]
+
+
+@router.delete("/{receipt_id}", status_code=204)
+def delete_receipt(receipt_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Removes the scan only; a transaction saved from it stays."""
+    db.delete(get_owned(db, user, receipt_id))
+    db.commit()
+    return Response(status_code=204)

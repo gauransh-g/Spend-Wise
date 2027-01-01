@@ -1,241 +1,104 @@
-# SpendWise 💰🤖
-> **AI-Powered Personal Finance, OCR Receipt Scanning & Group Expense Splitting Platform**
+# SpendWise
 
-SpendWise 2.0 is a full-stack personal finance application that combines **automated receipt scanning (OCR)**, **ML cash flow forecasting**, **Splitwise-style group expense splitting**, and an **interactive AI Copilot**.
+[![CI](https://github.com/gauransh-g/Spend-Wise/actions/workflows/ci.yml/badge.svg)](https://github.com/gauransh-g/Spend-Wise/actions/workflows/ci.yml)
 
-![SpendWise 2.0 Dashboard Preview](docs/screenshots/spendwise_dashboard.png)
+Track spending, scan receipts, split group costs, and see where your balance is heading.
 
----
+Built with FastAPI, React, TypeScript, scikit-learn, Tesseract and PostgreSQL.
 
-## ✨ Features
+![SpendWise dashboard](docs/screenshots/spendwise_dashboard.png)
 
-### 🧾 Smart OCR Receipt Scanner
-- **Automatic Text & Image Parsing**: Upload image receipts or paste receipt text to instantly extract merchant, date, total, tax breakdown, category, and individual itemized line items.
-- **Indian Supermarket & HSN Code Support**: Custom parsing engine tuned for store invoices (DMart, FreshMart, Big Bazaar, Reliance, Zomato, Amazon, Pharmacies). Automatically filters HSN codes (4 to 8-digit tax codes) and store header metadata.
-- **Tesseract OCR Artifact Correction**: Smart heuristic algorithm to resolve common OCR misreads (such as `₹1` being misread as `21`), ensuring 100% accurate totals.
+## What it does
 
-### 👥 Group Expense Splitting (Splitwise-style)
-- **Group Management**: Create groups (e.g. "Goa Trip", "Apartment Roommates"), add members, and track shared balances.
-- **Equal & Custom Splits**: Split expenses evenly or custom-assign amounts per member.
-- **Simplified Debt Settlement**: Automatically computes net balances ("Who owes whom") and allows 1-click settlements.
+- **Receipt scanning.** Upload a photo or PDF. Tesseract reads it, and a parser built around Indian invoices (HSN codes, CGST/SGST, rounding lines) extracts the merchant, date, tax, total and items. You check the draft before it's saved, and doubtful readings are flagged.
+- **30-day cash-flow forecast.** Shows the expected balance with a likely range, and the days your bills fall due.
+- **Group splitting.** Equal or custom shares, and settling up in at most *n − 1* payments for *n* people. Friends can be added by name and link their own account later with an invite link.
+- **Copilot.** Ask "how much did I spend on food last month?" or say "spent 450 on Swiggy yesterday". It looks up your real figures, and never saves anything without your confirmation.
+- **Budgets, recurring payments and unusual spending**, worked out from your history.
+- **Bank statement import** from CSV, with duplicate detection, and export.
 
-### 🤖 AI Financial Copilot
-- **Natural Language Assistant**: Query your finances in plain English (*"How much did I spend on food this month?"*, *"Who owes me money in Goa Trip?"*, *"Log expense ₹450 for Swiggy"*).
-- **Instant Insights**: Get smart budget tips, expense summaries, and spending velocity warnings.
+The demo gives every visitor a private account with five months of sample data, deleted after 24 hours.
 
-### 📊 Financial Intelligence & ML Cash Flow Forecasting
-- **30-Day Predictive Forecasting**: Scikit-Learn regression model predicts future daily bank balances based on historical income and spending velocity.
-- **Interactive Visualizations**: Rich Recharts analytics for monthly trends, category distribution, and balance trajectories.
-- **Category Budgets**: Set threshold alerts and track real-time monthly budget consumption.
-
----
-
-## 🏛️ System Architecture
-
-SpendWise 2.0 follows a modular multi-tier architecture separating client presentation, REST API routing, domain services (OCR, ML, Copilot, Splitwise), and database ORM storage:
+## How it works
 
 ```mermaid
-graph TD
-    subgraph Frontend ["Client Layer (React 19 + TypeScript)"]
-        UI["Dashboard & Component Views"]
-        ClientParser["Local Receipt Parser (parseReceipt.ts)"]
-        APIClient["API Service Layer (api.ts)"]
-    end
-
-    subgraph BackendGateway ["API Gateway & Router (FastAPI)"]
-        Router["FastAPI V1 Router (/api/v1)"]
-        AuthMiddleware["JWT Auth & Security (PyJWT + Bcrypt)"]
-        CORSMiddleware["CORS Middleware"]
-    end
-
-    subgraph ServiceEngines ["Core Domain Services"]
-        OCRService["OCR Receipt Engine (PyTesseract + Heuristic Regex)"]
-        SplitService["Group Splitwise Engine (Debt Graph Ledger)"]
-        CopilotService["Copilot AI Assistant (Natural Language Resolver)"]
-        MLService["ML Intelligence (Scikit-Learn Cashflow Regressor)"]
-    end
-
-    subgraph DataLayer ["Persistence Layer"]
-        ORM["SQLAlchemy 2.0 ORM"]
-        DB[(SQLite / PostgreSQL DB)]
-    end
-
-    UI --> APIClient
-    APIClient -->|HTTP REST / JSON| Router
-    Router --> AuthMiddleware
-    AuthMiddleware --> ServiceEngines
-
-    OCRService -->|Extracted Items & Totals| ORM
-    SplitService -->|Calculated Net Balances| ORM
-    CopilotService -->|Parsed Transactions & Queries| ORM
-    MLService -->|Predictive 30-Day Forecast| Router
-
-    ORM --> DB
+graph LR
+    UI["React + TypeScript"] -->|"/api/v1, JWT"| API["FastAPI"]
+    API --> OCR["Receipts<br/>Tesseract + parser"]
+    API --> ML["Forecast, categories,<br/>recurring, anomalies"]
+    API --> Split["Group balances"]
+    API --> Copilot["Copilot"]
+    Copilot -->|"function calling (optional)"| Gemini["Gemini API"]
+    Copilot --> Tools["Read-only, per-user tools"]
+    OCR & ML & Split & Tools --> DB[("PostgreSQL / SQLite")]
 ```
 
-### Architecture Component Breakdown
+In production a single container serves both the API and the built frontend.
 
-1. **Presentation & State (Frontend)**
-   - Single Page Application built with **React 19** and **TypeScript**.
-   - Modular view components (`DashboardView`, `TransactionsView`, `GroupsView`, `ReceiptScannerView`, `IntelligenceView`, `CopilotView`).
-   - Client-side fallback receipt parser for zero-latency local parsing.
+**Forecast.** Recurring bills and income are detected by interval and amount, then placed on their expected dates. The rest is predicted per day with ridge regression on weekday, trend and time of month. The model is backtested on the latest 14 days and only used if it beats a plain daily average. On the demo data its daily error is about ₹350, against about ₹640 for the average; that data is synthetic, so expect different numbers on yours. The app shows the comparison for your own history.
 
-2. **API Gateway & Middleware (Backend)**
-   - **FastAPI** framework handling REST endpoints with Pydantic schema validation.
-   - **JWT Authentication** securing all transactional and group operations.
-   - Automatic database table creation and seed data engine on startup.
+**Copilot.** With a Gemini key, the model answers through function calling on tools limited to the signed-in user. Without a key, or if Gemini fails, a rule-based engine answers using the same tools. With Gemini on, questions and the figures needed to answer them are sent to Google.
 
-3. **Domain Service Engines**
-   - **OCR Service**: Image preprocessing with Pillow, Tesseract OCR text extraction, HSN code filtering, and Rupee symbol misread auto-correction.
-   - **Splitwise Service**: Computes net balances across multi-user groups and resolves optimal debt settlements ("Who owes whom").
-   - **Copilot AI Service**: Contextual NLP query engine that parses financial commands and retrieves spend insights.
-   - **ML Intelligence Service**: Scikit-Learn linear regression model trained on transaction history to project 30-day balance trajectories.
+**Categories.** Your own past choice for a merchant comes first, then keyword rules, then a TF-IDF and logistic regression classifier, which falls back to "Other" when unsure.
 
-4. **Storage Layer**
-   - **SQLAlchemy 2.0 ORM** mapping relational models for Users, Accounts, Transactions, Categories, Groups, Group Members, Group Expenses, Splits, and Budgets.
+**Money.** Amounts are stored as `DECIMAL`, and splits are calculated in paise, so shares always add up to the total.
 
----
+## Run it locally
 
-## 🛠️ Technology Stack
-
-| Layer | Technologies Used |
-|---|---|
-| **Frontend** | React 19, TypeScript, Vite 8, Recharts, Lucide React, Modern Vanilla CSS |
-| **Backend API** | FastAPI (Python 3.13), SQLAlchemy 2.0 ORM, Pydantic V2, Uvicorn |
-| **Database** | SQLite (Default for zero-config local run) / PostgreSQL supported |
-| **Machine Learning** | Scikit-Learn, Pandas, NumPy |
-| **OCR Processing** | PyTesseract, PIL (Pillow), Custom Regex Engine |
-| **Security & Auth** | JWT Tokens (python-jose), Passlib (Bcrypt Password Hashing) |
-
----
-
-## 📁 Repository Structure
-
-```
-Spendwise 2.0/
-├── backend/
-│   ├── app/
-│   │   ├── api/          # FastAPI Route Handlers (auth, transactions, groups, receipts, copilot, intelligence)
-│   │   ├── core/         # Config, Database Engine, Security & JWT
-│   │   ├── models/       # SQLAlchemy ORM Database Models
-│   │   ├── schemas/      # Pydantic Request/Response Validation Schemas
-│   │   └── services/     # OCR Engine, ML Forecasting, Splitwise Logic, Copilot AI
-│   ├── tests/            # Pytest Automated Test Suite
-│   ├── requirements.txt  # Python Backend Dependencies
-│   └── main.py           # Application Entry Point & Seed Engine
-│
-├── frontend/
-│   ├── src/
-│   │   ├── components/   # UI Views (Dashboard, Transactions, Groups, ReceiptScanner, Intelligence, Copilot)
-│   │   ├── services/     # Axios/Fetch API Integration
-│   │   ├── utils/        # Frontend Client-side Receipt Parser & Helpers
-│   │   ├── App.tsx       # Main Application & Router Container
-│   │   └── index.css     # Design Tokens & Responsive Glassmorphism Styling
-│   ├── package.json      # Frontend Dependencies & Scripts
-│   └── vite.config.ts    # Vite Build Pipeline
-│
-├── .gitignore            # Git Ignore for node_modules, .db, .env, __pycache__
-└── README.md             # Project Documentation
-```
-
----
-
-## 🚀 Quick Start & Installation
-
-### Prerequisites
-- **Python** 3.10 or higher
-- **Node.js** 18 or higher (with npm)
-- *(Optional)* **Tesseract OCR**: Installed on system for reading uploaded image files locally (fallback text parser available built-in).
-
-### 0️⃣ Clone Repository
+You need Python 3.12+, Node 22+, and [Tesseract](https://tesseract-ocr.github.io/tessdoc/Installation.html) on your PATH for scanning images.
 
 ```bash
 git clone https://github.com/gauransh-g/Spend-Wise.git
-cd Spend-Wise
+cd Spend-Wise/backend
+python -m venv .venv
+.venv\Scripts\activate          # macOS/Linux: source .venv/bin/activate
+pip install -r requirements-dev.txt
+uvicorn app.main:app --reload   # http://localhost:8000/docs
 ```
 
----
-
-### 1️⃣ Backend Setup
+In a second terminal:
 
 ```bash
-# Navigate to backend directory
-cd backend
-
-# Create virtual environment (optional but recommended)
-python -m venv venv
-# On Windows:
-venv\Scripts\activate
-# On macOS/Linux:
-source venv/bin/activate
-
-# Install dependencies
-pip install -r requirements.txt
-
-# Run FastAPI Server
-python -m uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
-```
-
-> **API Documentation**: Once running, access the interactive Swagger API docs at `http://localhost:8000/docs`.
-
----
-
-### 2️⃣ Frontend Setup
-
-```bash
-# Navigate to frontend directory
-cd frontend
-
-# Install node dependencies
+cd Spend-Wise/frontend
 npm install
-
-# Run Vite Development Server
-npm run dev
+npm run dev                     # http://localhost:5173
 ```
 
-> Open your browser at `http://localhost:5173`.
+It uses SQLite with no setup. To change settings, copy `backend/.env.example` to `backend/.env`.
 
----
+## Deploy for free (Render and Neon)
 
-## 🧪 Running Tests
+1. Create a project at [neon.com](https://neon.com) and copy its connection string.
+2. In [Render](https://dashboard.render.com), choose **New → Blueprint** and select this repository. It reads `render.yaml`.
+3. Paste the connection string as `DATABASE_URL`. Add a `GEMINI_API_KEY` from [Google AI Studio](https://aistudio.google.com/apikey), or leave it blank.
 
-Run the backend test suite using `pytest`:
+Tables are created on first start. Render's free services sleep after 15 idle minutes, so the next visit takes about a minute to load.
+
+Anywhere else that runs containers works too:
 
 ```bash
-cd backend
-python -m pytest tests/test_all.py
+docker build -t spendwise .
+docker run -p 8000:8000 -e SECRET_KEY=<32+ random characters> -e DATABASE_URL=postgresql://... spendwise
 ```
 
-Build and type-check the frontend:
+## Tests
 
 ```bash
-cd frontend
-npm run build
+cd backend && pytest && ruff check .
+cd frontend && npm run lint && npm run build
 ```
 
----
+CI runs the backend tests on both SQLite and PostgreSQL, then builds the Docker image and checks that it starts.
 
-## 🔑 Demo Login
+After changing a model: `alembic revision --autogenerate -m "what changed"`. Migrations run when the app starts.
 
-The application automatically seeds a demo user on startup:
+## Known limits
 
-- **Email**: `demo@spendwise.com`
-- **Password**: `password123`
+- OCR depends on photo quality. Crumpled or handwritten receipts often need correcting.
+- Rate limits are kept in memory, so they only hold for a single instance.
+- Changing currency changes the symbol; it doesn't convert amounts.
+- There is no password reset by email yet.
 
----
+## License
 
-## 🐙 Pushing to GitHub
-
-To push updates to your GitHub account:
-
-```bash
-git add .
-git commit -m "docs: Add system architecture diagram and component breakdown to README"
-git push origin main
-```
-
----
-
-## 📄 License
-
-This project is licensed under the MIT License.
+[MIT](LICENSE)

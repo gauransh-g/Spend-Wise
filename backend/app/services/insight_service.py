@@ -1,76 +1,66 @@
-from typing import List, Dict, Any
-from datetime import datetime
-from app.schemas.schemas import InsightOut
+from datetime import timedelta
 
-def generate_financial_insights(transactions: List[Dict[str, Any]], budgets: List[Dict[str, Any]]) -> List[InsightOut]:
-    """
-    Computes deterministic, data-backed financial insights.
-    """
-    insights: List[InsightOut] = []
+from sqlalchemy.orm import Session
 
-    if not transactions:
-        insights.append(InsightOut(
-            title="Welcome to SpendWise 2.0",
-            description="Start logging your transactions or upload a receipt to generate smart insights.",
-            severity="info"
-        ))
-        return insights
+from app.core.config import today
+from app.models.models import User
+from app.services import finance
+from app.services.ml_service import add_months
 
-    now = datetime.utcnow()
-    curr_month_txs = [t for t in transactions if datetime.fromisoformat(str(t["transaction_date"])).month == now.month]
-    prev_month_txs = [t for t in transactions if datetime.fromisoformat(str(t["transaction_date"])).month == (now.month - 1 or 12)]
+SYMBOLS = {"INR": "₹", "USD": "$", "EUR": "€", "GBP": "£"}
 
-    # 1. Total Income & Expense
-    income_curr = sum(t["amount"] for t in curr_month_txs if t["transaction_type"] == "income")
-    expense_curr = sum(t["amount"] for t in curr_month_txs if t["transaction_type"] == "expense")
-    expense_prev = sum(t["amount"] for t in prev_month_txs if t["transaction_type"] == "expense")
 
-    if income_curr > 0:
-        savings = income_curr - expense_curr
-        savings_rate = round((savings / income_curr) * 100, 1)
-        insights.append(InsightOut(
-            title=f"Savings Rate: {savings_rate}%",
-            description=f"You earned ₹{income_curr:,.2f} and spent ₹{expense_curr:,.2f}, saving ₹{savings:,.2f} this month.",
-            severity="success" if savings_rate >= 20 else "warning"
-        ))
+def money(amount: float, currency: str) -> str:
+    sign = "-" if amount < 0 else ""
+    whole, frac = f"{abs(amount):.2f}".split(".")
+    if currency == "INR" and len(whole) > 3:  # 12,34,567 grouping
+        head, tail = whole[:-3], whole[-3:]
+        parts = []
+        while head:
+            parts.insert(0, head[-2:])
+            head = head[:-2]
+        whole = ",".join(parts + [tail])
+    elif currency != "INR":
+        whole = f"{int(whole):,}"
+    return f"{sign}{SYMBOLS.get(currency, '')}{whole}" + ("" if frac == "00" else f".{frac}")
 
-    # 2. Month-over-Month Spending Velocity
-    if expense_prev > 0:
-        pct_change = round(((expense_curr - expense_prev) / expense_prev) * 100, 1)
-        if pct_change > 15:
-            insights.append(InsightOut(
-                title=f"Monthly Spend Increased by {pct_change}%",
-                description=f"Your expenses increased from ₹{expense_prev:,.2f} last month to ₹{expense_curr:,.2f} this month.",
-                severity="warning"
-            ))
-        elif pct_change < -10:
-            insights.append(InsightOut(
-                title=f"Great job! Spending decreased by {abs(pct_change)}%",
-                description=f"You spent ₹{abs(expense_curr - expense_prev):,.2f} less than last month.",
-                severity="success"
-            ))
 
-    # 3. Category Deep-Dive (Food / Shopping)
-    food_curr = sum(t["amount"] for t in curr_month_txs if t.get("category_name") == "Food" and t["transaction_type"] == "expense")
-    food_prev = sum(t["amount"] for t in prev_month_txs if t.get("category_name") == "Food" and t["transaction_type"] == "expense")
+def build_insights(db: Session, user: User) -> list[dict]:
+    now = today()
+    start, _ = finance.month_bounds(now)
+    income, expenses, count = finance.totals(db, user, start, now)
+    prev_start = add_months(start, -1)
+    # Compare like with like: the same number of days into last month.
+    prev_end = min(prev_start + timedelta(days=now.day - 1), start - timedelta(days=1))
+    _, prev_expenses, _ = finance.totals(db, user, prev_start, prev_end)
 
-    if food_prev > 0 and food_curr > food_prev:
-        diff = food_curr - food_prev
-        pct = round((diff / food_prev) * 100, 1)
-        insights.append(InsightOut(
-            title=f"Food spending up {pct}%",
-            description=f"You spent ₹{diff:,.2f} more on restaurants and dining out compared to last month.",
-            severity="warning"
-        ))
+    def fmt(x):
+        return money(x, user.currency)
 
-    # 4. Top 3 Largest Expenses
-    expenses = sorted([t for t in curr_month_txs if t["transaction_type"] == "expense"], key=lambda x: x["amount"], reverse=True)
-    if expenses:
-        top_tx = expenses[0]
-        insights.append(InsightOut(
-            title="Largest Single Expense",
-            description=f"₹{top_tx['amount']:,.2f} at '{top_tx.get('merchant') or 'Unknown'}' on {datetime.fromisoformat(str(top_tx['transaction_date'])).strftime('%d %b')}.",
-            severity="info"
-        ))
-
-    return insights
+    out = []
+    for b in finance.budget_status(db, user):
+        if b["spent"] > b["amount_limit"]:
+            out.append({"severity": "warning", "title": f"{b['category_name']} is over budget",
+                        "description": f"{fmt(b['spent'])} spent of {fmt(b['amount_limit'])}."})
+        elif now.day >= 7 and b["projected"] > b["amount_limit"]:
+            out.append({"severity": "warning", "title": f"{b['category_name']} may go over budget",
+                        "description": f"At this pace you'll reach {fmt(b['projected'])} against a limit of {fmt(b['amount_limit'])}."})
+    # Ratios from the first few days of a month are noise (payday alone reads as a 100% savings rate).
+    if income > 0 and now.day >= 5:
+        rate = (income - expenses) / income * 100
+        out.append({"severity": "success" if rate >= 20 else "warning", "title": f"Savings rate {rate:.0f}%",
+                    "description": f"{fmt(income)} in and {fmt(expenses)} out so far this month."})
+    if prev_expenses > 0 and count and now.day >= 5:
+        change = (expenses - prev_expenses) / prev_expenses * 100
+        if abs(change) >= 10:
+            out.append({"severity": "warning" if change > 0 else "success",
+                        "title": f"Spending {'up' if change > 0 else 'down'} {abs(change):.0f}%",
+                        "description": f"{fmt(expenses)} versus {fmt(prev_expenses)} at this point last month."})
+    top = finance.spending_by_category(db, user, start, now)
+    if top:
+        out.append({"severity": "info", "title": f"{top[0]['category']} is your top category",
+                    "description": f"{fmt(top[0]['amount'])} across {top[0]['count']} transaction{'s' * (top[0]['count'] != 1)} this month."})
+    if not out:
+        out.append({"severity": "info", "title": "Nothing to report yet",
+                    "description": "Add a transaction or scan a receipt to start seeing insights."})
+    return out[:6]
