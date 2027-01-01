@@ -1,15 +1,28 @@
-from sqlalchemy import create_engine
-from sqlalchemy.orm import sessionmaker, declarative_base
+from sqlalchemy import create_engine, event
+from sqlalchemy.orm import DeclarativeBase, sessionmaker
+
 from app.core.config import settings
 
-db_url = settings.DATABASE_URL
-if db_url.startswith("sqlite"):
-    engine = create_engine(db_url, connect_args={"check_same_thread": False})
-else:
-    engine = create_engine(db_url, pool_pre_ping=True)
+is_sqlite = settings.DATABASE_URL.startswith("sqlite")
+engine = create_engine(
+    settings.DATABASE_URL,
+    **({"connect_args": {"check_same_thread": False}} if is_sqlite
+       # No server-side prepared statements: they break behind transaction poolers such as Neon's or Supabase's.
+       else {"connect_args": {"prepare_threshold": None}, "pool_pre_ping": True, "pool_size": 5, "max_overflow": 5, "pool_recycle": 280}),
+)
 
-SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
-Base = declarative_base()
+if is_sqlite:
+    @event.listens_for(engine, "connect")
+    def _enforce_foreign_keys(conn, _):
+        # SQLite ignores foreign keys by default, which hides bugs that Postgres would reject.
+        conn.execute("PRAGMA foreign_keys=ON")
+
+SessionLocal = sessionmaker(autoflush=False, bind=engine)
+
+
+class Base(DeclarativeBase):
+    pass
+
 
 def get_db():
     db = SessionLocal()

@@ -3,7 +3,9 @@ export type Theme = 'light' | 'dark';
 const KEY = 'sw_theme';
 
 export function getStoredTheme(): Theme {
-  return localStorage.getItem(KEY) === 'dark' ? 'dark' : 'light';
+  const saved = localStorage.getItem(KEY);
+  if (saved === 'dark' || saved === 'light') return saved;
+  return matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
 }
 
 export function applyTheme(theme: Theme) {
@@ -12,5 +14,5 @@ export function applyTheme(theme: Theme) {
 }
 
 export function initTheme() {
-  applyTheme(getStoredTheme());
+  document.documentElement.setAttribute('data-theme', getStoredTheme());
 }

@@ -1,0 +1,16 @@
+# Render Blueprint. Use an external Postgres (Neon's free plan works): Render's own free database expires after 30 days.
+services:
+  - type: web
+    name: spendwise
+    runtime: docker
+    plan: free
+    region: singapore
+    healthCheckPath: /health
+    autoDeployTrigger: checksPass
+    envVars:
+      - key: SECRET_KEY
+        generateValue: true
+      - key: DATABASE_URL
+        sync: false
+      - key: GEMINI_API_KEY # optional: leave blank to use the built-in rule engine
+        sync: false

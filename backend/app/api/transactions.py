@@ -1,186 +1,301 @@
-from fastapi import APIRouter, Depends, HTTPException, Query
+import csv
+import io
+import re
+from datetime import date, datetime, timedelta
+from typing import Literal
+
+from fastapi import APIRouter, Depends, HTTPException, Query, Response, UploadFile
+from pydantic import ValidationError
+from sqlalchemy import case, func, or_, select
 from sqlalchemy.orm import Session
-from typing import List, Optional
-from datetime import datetime
-from app.core.database import get_db
+
 from app.api.auth import get_current_user
-from app.models.models import User, Transaction, Account, Category
+from app.core.config import today
+from app.core.database import get_db
+from app.models.models import Account, Category, Transaction, User
 from app.schemas.schemas import (
-    TransactionCreate, TransactionOut, CategoryOut, CategoryCreate,
-    AccountOut, AccountCreate
+    AccountCreate,
+    AccountOut,
+    CategoryOut,
+    ImportResult,
+    TransactionCreate,
+    TransactionOut,
+    TransactionPage,
 )
+from app.services import finance
+from app.services.ml_service import add_months, categorize
 
 router = APIRouter(prefix="/transactions", tags=["Transactions"])
 
-@router.get("/accounts", response_model=List[AccountOut])
-def get_accounts(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return db.query(Account).filter(Account.user_id == current_user.id).all()
 
-@router.post("/accounts", response_model=AccountOut)
-def create_account(acc_in: AccountCreate, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    acc = Account(
-        user_id=current_user.id,
-        name=acc_in.name,
-        account_type=acc_in.account_type,
-        balance=acc_in.balance,
-        currency=acc_in.currency
-    )
-    db.add(acc)
+@router.get("/accounts", response_model=list[AccountOut])
+def get_accounts(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return db.scalars(select(Account).where(Account.user_id == user.id).order_by(Account.created_at)).all()
+
+
+@router.post("/accounts", response_model=AccountOut, status_code=201)
+def create_account(data: AccountCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    account = Account(user_id=user.id, **data.model_dump())
+    db.add(account)
     db.commit()
-    db.refresh(acc)
-    return acc
+    return account
 
-@router.get("/categories", response_model=List[CategoryOut])
-def get_categories(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    return db.query(Category).filter((Category.user_id == current_user.id) | (Category.is_system == True)).all()
 
-@router.post("/categories", response_model=CategoryOut)
-def create_category(cat_in: CategoryCreate, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    cat = Category(user_id=current_user.id, name=cat_in.name, icon=cat_in.icon, color=cat_in.color, is_system=False)
-    db.add(cat)
+@router.patch("/accounts/{account_id}", response_model=AccountOut)
+def update_account(account_id: str, data: AccountCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Rename an account or correct its balance to match the bank."""
+    account = owned_account(db, user, account_id)
+    for field, value in data.model_dump().items():
+        setattr(account, field, value)
     db.commit()
-    db.refresh(cat)
-    return cat
+    return account
 
-@router.post("/", response_model=TransactionOut)
-def create_transaction(tx_in: TransactionCreate, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    # Verify account
-    acc = None
-    if tx_in.account_id:
-        acc = db.query(Account).filter(Account.id == tx_in.account_id, Account.user_id == current_user.id).first()
-    else:
-        acc = db.query(Account).filter(Account.user_id == current_user.id).first()
 
+@router.get("/categories", response_model=list[CategoryOut])
+def get_categories(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return list(finance.user_categories(db, user).values())
+
+
+def owned_account(db: Session, user: User, account_id: str | None) -> Account:
+    """The given account (locked, so concurrent balance updates queue up), or the user's first one."""
+    q = select(Account).where(Account.user_id == user.id).order_by(Account.created_at).limit(1).with_for_update()
+    account = db.scalar(q.where(Account.id == account_id) if account_id else q)
+    if not account:
+        raise HTTPException(404, "Account not found")
+    return account
+
+
+def resolve_category(db: Session, user: User, data: TransactionCreate) -> Category:
+    categories = finance.user_categories(db, user)
+    if data.category_id:
+        if chosen := next((c for c in categories.values() if c.id == data.category_id), None):
+            return chosen
+        raise HTTPException(404, "Category not found")
+    if data.transaction_type == "income":
+        return categories["Income"]
+    name, _ = categorize(data.merchant, data.description or "", finance.merchant_history(db, user))
+    return categories.get(name) or categories["Other"]
+
+
+def check_date(day: date) -> date:
+    if day > today() + timedelta(days=1):  # one day of slack for users east of the app timezone
+        raise HTTPException(422, "The date can't be in the future")
+    return day
+
+
+def add_transaction(db: Session, user: User, data: TransactionCreate) -> Transaction:
+    """Create a transaction and update its account balance. The caller commits."""
+    account = owned_account(db, user, data.account_id)
+    category = resolve_category(db, user, data)
     tx = Transaction(
-        user_id=current_user.id,
-        account_id=acc.id if acc else None,
-        category_id=tx_in.category_id,
-        amount=tx_in.amount,
-        currency=tx_in.currency or current_user.currency,
-        merchant=tx_in.merchant,
-        description=tx_in.description,
-        transaction_type=tx_in.transaction_type,
-        transaction_date=tx_in.transaction_date or datetime.utcnow(),
-        status="completed"
-    )
+        user_id=user.id, account_id=account.id, category_id=category.id, amount=round(data.amount, 2), merchant=data.merchant,
+        description=data.description, transaction_type=data.transaction_type, transaction_date=check_date(data.transaction_date or today()))
     db.add(tx)
+    finance.post_to_account(account, tx.transaction_type, tx.amount)
+    db.flush()
+    return tx
 
-    # Adjust account balance
-    if acc:
-        if tx.transaction_type == "expense":
-            acc.balance -= tx.amount
-        elif tx.transaction_type == "income":
-            acc.balance += tx.amount
 
+@router.post("/", response_model=TransactionOut, status_code=201)
+def create_transaction(data: TransactionCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tx = add_transaction(db, user, data)
     db.commit()
-    db.refresh(tx)
+    return tx
 
-    cat_name = tx.category.name if tx.category else None
-    res = TransactionOut.model_validate(tx)
-    res.category_name = cat_name
-    return res
 
-@router.get("/", response_model=List[TransactionOut])
-def get_transactions(
-    category_id: Optional[str] = None,
-    merchant: Optional[str] = None,
-    min_amount: Optional[float] = None,
-    max_amount: Optional[float] = None,
-    start_date: Optional[str] = None,
-    end_date: Optional[str] = None,
-    current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db)
+@router.get("/", response_model=TransactionPage)
+def list_transactions(
+    search: str | None = Query(None, max_length=100),
+    category_id: str | None = None,
+    transaction_type: Literal["income", "expense"] | None = None,
+    start_date: date | None = None,
+    end_date: date | None = None,
+    limit: int = Query(50, ge=1, le=200),
+    offset: int = Query(0, ge=0),
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
 ):
-    query = db.query(Transaction).filter(Transaction.user_id == current_user.id)
-
+    where = [Transaction.user_id == user.id]
+    if search:
+        where.append(or_(Transaction.merchant.icontains(search, autoescape=True), Transaction.description.icontains(search, autoescape=True)))
     if category_id:
-        query = query.filter(Transaction.category_id == category_id)
-    if merchant:
-        query = query.filter(Transaction.merchant.ilike(f"%{merchant}%"))
-    if min_amount is not None:
-        query = query.filter(Transaction.amount >= min_amount)
-    if max_amount is not None:
-        query = query.filter(Transaction.amount <= max_amount)
+        where.append(Transaction.category_id == category_id)
+    if transaction_type:
+        where.append(Transaction.transaction_type == transaction_type)
     if start_date:
-        query = query.filter(Transaction.transaction_date >= datetime.fromisoformat(start_date))
+        where.append(Transaction.transaction_date >= start_date)
     if end_date:
-        query = query.filter(Transaction.transaction_date <= datetime.fromisoformat(end_date))
+        where.append(Transaction.transaction_date <= end_date)
 
-    txs = query.order_by(Transaction.transaction_date.desc()).all()
-    
-    out = []
-    for t in txs:
-        t_out = TransactionOut.model_validate(t)
-        t_out.category_name = t.category.name if t.category else "Uncategorized"
-        out.append(t_out)
-    return out
+    def total(kind):
+        return func.coalesce(func.sum(case((Transaction.transaction_type == kind, Transaction.amount), else_=0)), 0)
+    count, income, expenses = db.execute(select(func.count(), total("income"), total("expense")).where(*where)).one()
+    items = db.scalars(select(Transaction).where(*where).order_by(Transaction.transaction_date.desc(), Transaction.created_at.desc())
+                       .limit(limit).offset(offset)).all()
+    return {"items": items, "total": count, "income": round(float(income), 2), "expenses": round(float(expenses), 2)}
+
+
+def get_owned(db: Session, user: User, tx_id: str) -> Transaction:
+    tx = db.scalar(select(Transaction).where(Transaction.id == tx_id, Transaction.user_id == user.id))
+    if not tx:
+        raise HTTPException(404, "Transaction not found")
+    return tx
+
 
 @router.put("/{tx_id}", response_model=TransactionOut)
-def update_transaction(tx_id: str, tx_in: TransactionCreate, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    tx = db.query(Transaction).filter(Transaction.id == tx_id, Transaction.user_id == current_user.id).first()
-    if not tx:
-        raise HTTPException(status_code=404, detail="Transaction not found")
-
-    tx.amount = tx_in.amount
-    tx.merchant = tx_in.merchant
-    tx.description = tx_in.description
-    tx.category_id = tx_in.category_id
-    tx.transaction_type = tx_in.transaction_type
-    if tx_in.transaction_date:
-        tx.transaction_date = tx_in.transaction_date
-
+def update_transaction(tx_id: str, data: TransactionCreate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tx = get_owned(db, user, tx_id)
+    category = resolve_category(db, user, data)
+    if tx.account_id:
+        finance.post_to_account(owned_account(db, user, tx.account_id), tx.transaction_type, tx.amount, sign=-1)
+    account = owned_account(db, user, data.account_id or tx.account_id)
+    tx.account_id, tx.category = account.id, category
+    tx.amount, tx.merchant, tx.description = round(data.amount, 2), data.merchant, data.description
+    tx.transaction_type = data.transaction_type
+    tx.transaction_date = check_date(data.transaction_date or tx.transaction_date)
+    finance.post_to_account(account, tx.transaction_type, tx.amount)
     db.commit()
-    db.refresh(tx)
-    res = TransactionOut.model_validate(tx)
-    res.category_name = tx.category.name if tx.category else "Uncategorized"
-    return res
+    return tx
 
-@router.delete("/{tx_id}")
-def delete_transaction(tx_id: str, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    tx = db.query(Transaction).filter(Transaction.id == tx_id, Transaction.user_id == current_user.id).first()
-    if not tx:
-        raise HTTPException(status_code=404, detail="Transaction not found")
-    
+
+@router.delete("/{tx_id}", status_code=204)
+def delete_transaction(tx_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    tx = get_owned(db, user, tx_id)
+    if tx.account_id:
+        finance.post_to_account(owned_account(db, user, tx.account_id), tx.transaction_type, tx.amount, sign=-1)
     db.delete(tx)
     db.commit()
-    return {"message": "Transaction deleted successfully"}
+    return Response(status_code=204)
+
 
 @router.get("/summary/monthly")
-def get_monthly_summary(month: Optional[int] = None, year: Optional[int] = None, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    now = datetime.utcnow()
-    m = month or now.month
-    y = year or now.year
-
-    txs = db.query(Transaction).filter(Transaction.user_id == current_user.id).all()
-    accounts = db.query(Account).filter(Account.user_id == current_user.id).all()
-
-    total_income = sum(t.amount for t in txs if t.transaction_type == "income")
-    total_expenses = sum(t.amount for t in txs if t.transaction_type == "expense")
-    total_balance = sum(a.balance for a in accounts) if accounts else (total_income - total_expenses)
-
-    month_txs = [t for t in txs if t.transaction_date.month == m and t.transaction_date.year == y]
-
-    monthly_income = sum(t.amount for t in month_txs if t.transaction_type == "income")
-    monthly_expenses = sum(t.amount for t in month_txs if t.transaction_type == "expense")
-    savings = monthly_income - monthly_expenses
-
-    category_breakdown = {}
-    for t in month_txs:
-        if t.transaction_type == "expense":
-            cat_name = t.category.name if t.category else "Uncategorized"
-            category_breakdown[cat_name] = category_breakdown.get(cat_name, 0.0) + t.amount
-
+def monthly_summary(month: int | None = Query(None, ge=1, le=12), year: int | None = Query(None, ge=2000, le=2100),
+                    user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    now = today()
+    start, end = finance.month_bounds(date(year or now.year, month or now.month, 1))
+    income, expenses, count = finance.totals(db, user, start, end)
+    trend = []
+    for i in range(5, -1, -1):
+        s, e = finance.month_bounds(add_months(start, -i))
+        m_income, m_expenses, _ = (income, expenses, 0) if i == 0 else finance.totals(db, user, s, e)
+        trend.append({"month": s.strftime("%b"), "income": m_income, "expenses": m_expenses})
     return {
-        "month": m,
-        "year": y,
-        "income": round(monthly_income, 2),
-        "monthly_income": round(monthly_income, 2),
-        "expenses": round(monthly_expenses, 2),
-        "monthly_expenses": round(monthly_expenses, 2),
-        "total_income": round(total_income, 2),
-        "total_expenses": round(total_expenses, 2),
-        "total_balance": round(total_balance, 2),
-        "savings": round(savings, 2),
-        "savings_rate": round((savings / monthly_income * 100), 1) if monthly_income > 0 else 0.0,
-        "category_breakdown": [{"category": k, "amount": round(v, 2)} for k, v in category_breakdown.items()]
+        "month": start.month, "year": start.year, "income": income, "expenses": expenses, "transactions": count,
+        "savings": round(income - expenses, 2), "savings_rate": round((income - expenses) / income * 100, 1) if income else None,
+        "total_balance": finance.total_balance(db, user),
+        "category_breakdown": finance.spending_by_category(db, user, start, end), "trend": trend,
     }
+
+
+# ── CSV ───────────────────────────────────────────────────────────────────────
+
+def _csv_safe(value: str) -> str:
+    # Spreadsheets run cells that start with these characters as formulas.
+    return "'" + value if value[:1] in "=+-@\t\r" else value
+
+
+@router.get("/export/csv")
+def export_csv(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    buf = io.StringIO()
+    writer = csv.writer(buf)
+    writer.writerow(["date", "merchant", "category", "type", "amount", "note"])
+    for t in db.scalars(select(Transaction).where(Transaction.user_id == user.id).order_by(Transaction.transaction_date)):
+        writer.writerow([t.transaction_date, _csv_safe(t.merchant), _csv_safe(t.category_name), t.transaction_type,
+                         f"{t.amount:.2f}", _csv_safe(t.description or "")])
+    return Response("\ufeff" + buf.getvalue(), media_type="text/csv",  # BOM: Excel needs it to read UTF-8
+                    headers={"Content-Disposition": 'attachment; filename="spendwise-transactions.csv"'})
+
+
+_COLUMNS = {
+    "date": ("date", "transaction date", "txn date", "value date"),
+    "merchant": ("merchant", "description", "narration", "particulars", "details", "payee"),
+    "amount": ("amount", "amount (inr)"),
+    "debit": ("debit", "withdrawal", "withdrawal amt.", "withdrawal amt", "debit amount"),
+    "credit": ("credit", "deposit", "deposit amt.", "deposit amt", "credit amount"),
+    "type": ("type", "transaction type", "dr/cr"),
+    "category": ("category",),
+    "note": ("note", "notes"),
+}
+MAX_IMPORT_ROWS = 2000
+
+
+def _number(raw: str | None) -> float:
+    cleaned = re.sub(r"[^\d.\-]", "", raw or "")
+    return float(cleaned) if cleaned else 0.0
+
+
+def _csv_date(raw: str) -> date:
+    for fmt in ("%Y-%m-%d", "%d/%m/%Y", "%d-%m-%Y", "%d/%m/%y", "%d-%m-%y", "%d %b %Y", "%d-%b-%Y"):
+        try:
+            return datetime.strptime(raw.strip(), fmt).date()
+        except ValueError:
+            pass
+    raise ValueError(f"unrecognised date '{raw[:20]}'")
+
+
+@router.post("/import/csv", response_model=ImportResult)
+def import_csv(file: UploadFile, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Import a bank statement or a SpendWise export. Rows already present are skipped."""
+    raw = file.file.read(2_000_001)
+    if len(raw) > 2_000_000:
+        raise HTTPException(413, "CSV files can be up to 2 MB")
+    try:
+        text = raw.decode("utf-8-sig")
+    except UnicodeDecodeError:
+        text = raw.decode("cp1252", errors="replace")
+    reader = csv.DictReader(io.StringIO(text))
+    headers = {(h or "").strip().lower(): h for h in reader.fieldnames or []}
+    cols = {key: next((headers[a] for a in aliases if a in headers), None) for key, aliases in _COLUMNS.items()}
+    if not cols["date"] or not cols["merchant"] or not (cols["amount"] or cols["debit"] or cols["credit"]):
+        raise HTTPException(422, "The CSV needs a date column, a description or merchant column, and an amount or debit/credit column")
+
+    account = owned_account(db, user, None)
+    categories = finance.user_categories(db, user)
+    by_name = {n.lower(): c for n, c in categories.items()}
+    history = finance.merchant_history(db, user)
+    # Count duplicates, so two genuine ₹20 teas on one day in the file both survive a first import.
+    existing: dict[tuple, int] = {}
+    for row in db.execute(select(Transaction.transaction_date, func.lower(Transaction.merchant), Transaction.amount, Transaction.transaction_type)
+                          .where(Transaction.user_id == user.id)):
+        existing[tuple(row)] = existing.get(tuple(row), 0) + 1
+
+    imported, skipped, errors = 0, 0, []
+    for line, row in enumerate(reader, start=2):
+        if line > MAX_IMPORT_ROWS + 1:
+            errors.append(f"Only the first {MAX_IMPORT_ROWS} rows were read")
+            break
+        try:
+            def cell(key, row=row):
+                return (row.get(cols[key]) or "").strip() if cols[key] else ""
+            day = _csv_date(cell("date"))
+            amount, kind = _number(cell("amount")), cell("type").lower()
+            if amount:
+                is_income = kind in ("income", "credit", "cr", "cr.") or (not kind and amount > 0 and bool(cols["debit"] or cols["credit"]))
+            else:
+                debit, credit = _number(cell("debit")), _number(cell("credit"))
+                amount, is_income = (credit, True) if credit else (debit, False)
+            data = TransactionCreate(merchant=cell("merchant").lstrip("'")[:200], amount=round(abs(amount), 2), description=cell("note") or None,
+                                     transaction_type="income" if is_income else "expense", transaction_date=day)
+            if day > today() + timedelta(days=1):
+                raise ValueError("date is in the future")
+        except ValidationError:
+            errors.append(f"Row {line}: missing merchant or invalid amount")
+            continue
+        except ValueError as e:
+            errors.append(f"Row {line}: {e}")
+            continue
+        key = (day, data.merchant.lower(), data.amount, data.transaction_type)
+        if existing.get(key):
+            existing[key] -= 1
+            skipped += 1
+            continue
+        category = by_name.get(cell("category").lower())
+        if not category:
+            name = "Income" if is_income else categorize(data.merchant, data.description or "", history)[0]
+            category = categories.get(name) or categories["Other"]
+        db.add(Transaction(user_id=user.id, account_id=account.id, category_id=category.id, amount=data.amount, merchant=data.merchant,
+                           description=data.description, transaction_type=data.transaction_type, transaction_date=day))
+        finance.post_to_account(account, data.transaction_type, data.amount)
+        imported += 1
+    db.commit()
+    return {"imported": imported, "skipped": skipped, "errors": errors[:20]}

@@ -1,164 +1,78 @@
-import { useState, useEffect, useRef } from 'react';
-import { Send, Bot, Sparkles, RefreshCw } from 'lucide-react';
-import { queryCopilot } from '../services/api';
+import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { Send } from 'lucide-react';
+import { api, type Proposal } from '../lib/api';
+import { longDate, message, money } from '../lib/format';
+import { ActionForm, PageHeader, useLoad, useToast } from '../lib/ui';
 
-type Message = { role: 'user' | 'ai'; text: string; timestamp: string; isError?: boolean };
+type Message = { role: 'user' | 'assistant'; text: string; proposal?: Proposal | null; done?: 'saved' | 'dismissed'; error?: boolean };
+const PROMPTS = ['How much did I spend on food last month?', 'Who owes me money?', 'What subscriptions do I have?', 'What will my balance be in 30 days?', 'Any unusual spending?', 'Spent 450 on Swiggy yesterday'];
 
-const QUICK_PROMPTS = [
-  "How's my spending this month?",
-  "Which category am I overspending in?",
-  "What are my recurring expenses?",
-  "Show my top expense categories",
-  "Am I on track with my savings goal?",
-  "Detect any unusual transactions",
-];
+/** Renders **bold** and "- " lists as elements, so a reply can never inject HTML. */
+function RichText({ text }: { text: string }) {
+  const bold = (line: string): ReactNode[] => line.split(/\*\*(.+?)\*\*/g).map((part, i) => i % 2 ? <strong key={i}>{part}</strong> : part);
+  return <>{text.split('\n').map((line, i) => /^[-*] /.test(line) ? <div key={i} className="bullet">{bold(line.slice(2))}</div> : <div key={i}>{line ? bold(line) : ' '}</div>)}</>;
+}
 
 export default function CopilotView() {
-  const [messages, setMessages] = useState<Message[]>([
-    {
-      role: 'ai',
-      text: "Hi! 👋 I'm your AI financial copilot. I analyze your real transaction data to answer questions about your spending, budgets, and savings. What would you like to know?",
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    }
-  ]);
+  const toast = useToast();
+  const engine = useLoad(api.copilotStatus).data?.engine;
+  const { data: categories = [] } = useLoad(api.categories);
+  const [messages, setMessages] = useState<Message[]>([]);
   const [input, setInput] = useState('');
-  const [loading, setLoading] = useState(false);
-  const bottomRef = useRef<HTMLDivElement>(null);
+  const [busy, setBusy] = useState(false);
+  const end = useRef<HTMLDivElement>(null);
+  useEffect(() => { if (messages.length) end.current?.scrollIntoView({ behavior: 'smooth', block: 'nearest' }); }, [messages, busy]);
 
-  useEffect(() => {
-    bottomRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [messages]);
-
-  const send = async (text?: string) => {
-    const q = (text || input).trim();
-    if (!q || loading) return;
-    const now = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-
-    setMessages(m => [...m, { role: 'user', text: q, timestamp: now }]);
+  const ask = async (query: string) => {
+    query = query.trim();
+    if (!query || busy) return;
+    const history = messages.filter(m => !m.error).slice(-8).map(({ role, text }) => ({ role, text }));
+    setMessages(m => [...m, { role: 'user', text: query }]);
     setInput('');
-    setLoading(true);
-
+    setBusy(true);
     try {
-      const res = await queryCopilot(q);
-      const aiText = res.answer || res.response || res.message || res.detail
-        || (typeof res === 'string' ? res : JSON.stringify(res, null, 2));
-
-      setMessages(m => [...m, {
-        role: 'ai',
-        text: aiText,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-      }]);
+      const r = await api.askCopilot(query, history);
+      setMessages(m => [...m, { role: 'assistant', text: r.answer, proposal: r.proposal }]);
     } catch (e) {
-      setMessages(m => [...m, {
-        role: 'ai',
-        text: "Sorry, I couldn't connect to the backend. Please make sure the API server is running at http://localhost:8000.",
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        isError: true
-      }]);
-    } finally {
-      setLoading(false);
-    }
+      setMessages(m => [...m, { role: 'assistant', text: message(e), error: true }]);
+    } finally { setBusy(false); }
   };
-
-  const clearChat = () => {
-    setMessages([{
-      role: 'ai',
-      text: "Chat cleared! How can I help you analyze your finances?",
-      timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })
-    }]);
-  };
+  const resolve = (i: number, done: Message['done']) => setMessages(m => m.map((x, j) => j === i ? { ...x, done } : x));
 
   return (
-    <div>
-      <div className="page-header">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 12 }}>
-            <div style={{ width: 44, height: 44, borderRadius: 12, background: 'linear-gradient(135deg, #8b5cf6, #6366f1)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-              <Bot size={24} color="white" />
-            </div>
-            <div>
-              <h1 className="page-greeting" style={{ marginBottom: 2 }}>AI Copilot 🤖</h1>
-              <p className="page-subtitle">SQL-grounded financial intelligence powered by your real transaction data.</p>
-            </div>
-          </div>
-          <button className="btn btn-secondary" onClick={clearChat}>
-            <RefreshCw size={14} /> Clear Chat
-          </button>
-        </div>
-      </div>
-
-      {/* Quick Prompts */}
-      <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', marginBottom: 16 }}>
-        {QUICK_PROMPTS.map(q => (
-          <button key={q} onClick={() => send(q)} disabled={loading}
-            style={{
-              padding: '7px 14px', borderRadius: 99, border: '1px solid var(--border)',
-              background: 'white', fontSize: 12.5, color: 'var(--text-secondary)', cursor: loading ? 'not-allowed' : 'pointer',
-              fontFamily: 'var(--font)', transition: 'all 0.15s', opacity: loading ? 0.6 : 1,
-            }}
-            onMouseEnter={e => { if (!loading) { (e.currentTarget).style.background = 'var(--bg-hover)'; (e.currentTarget).style.color = 'var(--text-primary)'; }}}
-            onMouseLeave={e => { (e.currentTarget).style.background = 'white'; (e.currentTarget).style.color = 'var(--text-secondary)'; }}
-          >
-            <Sparkles size={11} style={{ display: 'inline', marginRight: 4 }} />
-            {q}
-          </button>
-        ))}
-      </div>
-
-      {/* Chat Container */}
+    <div className="copilot">
+      <PageHeader title="Copilot" subtitle={engine === 'gemini' ? 'Answers come from your data. Your questions and the figures needed to answer them are sent to Google Gemini.' : 'Ask about your money in plain English'}>
+        {!!messages.length && <button className="btn btn-secondary" disabled={busy} onClick={() => setMessages([])}>Clear</button>}
+      </PageHeader>
       <div className="copilot-chat-container">
-        <div className="copilot-messages">
+        <div className="copilot-messages" aria-live="polite">
+          {!messages.length && <div className="prompts">{PROMPTS.map(p => <button key={p} className="btn btn-secondary" onClick={() => ask(p)}>{p}</button>)}</div>}
           {messages.map((m, i) => (
-            <div key={i} className={`chat-msg ${m.role}`}>
-              {m.role === 'ai' && (
-                <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-                  <div style={{ width: 22, height: 22, borderRadius: 6, background: m.isError ? '#fef2f2' : 'linear-gradient(135deg, #8b5cf6, #6366f1)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                    <Bot size={12} color="white" />
-                  </div>
-                  <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>AI Copilot</span>
-                  <span style={{ fontSize: 10.5, color: 'var(--text-muted)' }}>{m.timestamp}</span>
+            <div key={i} className={`chat-msg ${m.role === 'user' ? 'user' : 'ai'}`}>
+              <div className={`chat-bubble ${m.error ? 'bad' : ''}`}><RichText text={m.text} /></div>
+              {m.proposal && (
+                <div className="card proposal">
+                  <div className="row between"><strong>{m.proposal.merchant}</strong><strong>{m.proposal.transaction_type === 'income' ? '+' : '−'}{money(m.proposal.amount)}</strong></div>
+                  <div className="hint">{m.proposal.category} · {longDate(m.proposal.transaction_date)}</div>
+                  {m.done ? <div className="hint">{m.done === 'saved' ? '✓ Saved' : 'Not saved'}</div> : (
+                    <ActionForm submit="Save transaction" onCancel={() => resolve(i, 'dismissed')} onSubmit={async () => {
+                      const { category, ...tx } = m.proposal!;
+                      await api.saveTransaction({ ...tx, category_id: categories.find(c => c.name === category)?.id });
+                      resolve(i, 'saved');
+                      toast('Transaction saved');
+                    }} />
+                  )}
                 </div>
-              )}
-              <div className="chat-bubble"
-                style={{ whiteSpace: 'pre-wrap', background: m.isError ? '#fef2f2' : undefined, borderColor: m.isError ? '#fecaca' : undefined }}>
-                {m.text}
-              </div>
-              {m.role === 'user' && (
-                <div style={{ fontSize: 10.5, color: 'var(--text-muted)', textAlign: 'right', marginTop: 2 }}>{m.timestamp}</div>
               )}
             </div>
           ))}
-
-          {loading && (
-            <div className="chat-msg ai">
-              <div style={{ display: 'flex', alignItems: 'center', gap: 6, marginBottom: 4 }}>
-                <div style={{ width: 22, height: 22, borderRadius: 6, background: 'linear-gradient(135deg, #8b5cf6, #6366f1)', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-                  <Bot size={12} color="white" />
-                </div>
-                <span style={{ fontSize: 11.5, color: 'var(--text-muted)', fontWeight: 600 }}>AI Copilot</span>
-              </div>
-              <div className="chat-bubble" style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-                <span className="spinner" />
-                <span style={{ fontSize: 12.5, color: 'var(--text-muted)' }}>Querying your financial data...</span>
-              </div>
-            </div>
-          )}
-          <div ref={bottomRef} />
+          {busy && <div className="chat-msg ai"><div className="chat-bubble"><span className="spinner small" /> Looking at your data…</div></div>}
+          <div ref={end} />
         </div>
-
-        <div className="copilot-input-bar">
-          <input
-            className="copilot-input"
-            placeholder="Ask about your finances... (Press Enter to send)"
-            value={input}
-            onChange={e => setInput(e.target.value)}
-            onKeyDown={e => { if (e.key === 'Enter' && !e.shiftKey) { e.preventDefault(); send(); }}}
-            disabled={loading}
-          />
-          <button className="copilot-send-btn" onClick={() => send()} disabled={!input.trim() || loading}>
-            <Send size={16} />
-          </button>
-        </div>
+        <form className="copilot-input-bar" onSubmit={e => { e.preventDefault(); ask(input); }}>
+          <input className="copilot-input" aria-label="Ask the copilot" maxLength={500} placeholder="Ask a question, or say “spent 200 on lunch”" value={input} onChange={e => setInput(e.target.value)} />
+          <button className="copilot-send-btn" aria-label="Send" disabled={!input.trim() || busy}><Send size={16} /></button>
+        </form>
       </div>
     </div>
   );

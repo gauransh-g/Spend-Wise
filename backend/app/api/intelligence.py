@@ -1,122 +1,64 @@
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query, Response
+from sqlalchemy import select
 from sqlalchemy.orm import Session
-from typing import List
-from datetime import datetime
-from app.core.database import get_db
+
 from app.api.auth import get_current_user
-from app.models.models import User, Transaction, Account, Budget
-from app.schemas.schemas import (
-    CategorizationComparison, AnomalyResult, RecurringResult,
-    ForecastPoint, BudgetStatus, InsightOut
-)
-from app.services.ml_service import (
-    compare_categorizer, detect_anomalies, detect_recurring_expenses,
-    generate_cash_flow_forecast
-)
-from app.services.insight_service import generate_financial_insights
+from app.core.config import today
+from app.core.database import get_db
+from app.models.models import Budget, Category, User
+from app.schemas.schemas import BudgetSet, BudgetStatus
+from app.services import finance
+from app.services.insight_service import build_insights
+from app.services.ml_service import detect_anomalies, detect_recurring, forecast_cash_flow
 
-router = APIRouter(prefix="/intelligence", tags=["Financial Intelligence & ML"])
+router = APIRouter(prefix="/intelligence", tags=["Budgets & Analytics"])
 
-@router.get("/categorize-benchmark", response_model=CategorizationComparison)
-def test_categorize_comparison(merchant: str, description: str = ""):
-    return compare_categorizer(merchant, description)
 
-@router.get("/anomalies", response_model=List[AnomalyResult])
-def get_spending_anomalies(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    txs = db.query(Transaction).filter(Transaction.user_id == current_user.id).all()
-    tx_dicts = []
-    for t in txs:
-        tx_dicts.append({
-            "id": t.id,
-            "merchant": t.merchant,
-            "amount": t.amount,
-            "category_id": t.category_id,
-            "category_name": t.category.name if t.category else "Uncategorized",
-            "transaction_type": t.transaction_type,
-            "transaction_date": t.transaction_date.isoformat()
-        })
-    return detect_anomalies(tx_dicts)
+@router.get("/anomalies")
+def anomalies(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return detect_anomalies(finance.load_txs(db, user), today())
 
-@router.get("/recurring", response_model=List[RecurringResult])
-def get_recurring_commitments(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    txs = db.query(Transaction).filter(Transaction.user_id == current_user.id).all()
-    tx_dicts = []
-    for t in txs:
-        tx_dicts.append({
-            "id": t.id,
-            "merchant": t.merchant,
-            "amount": t.amount,
-            "transaction_type": t.transaction_type,
-            "transaction_date": t.transaction_date.isoformat()
-        })
-    return detect_recurring_expenses(tx_dicts)
 
-@router.get("/cashflow-forecast", response_model=List[ForecastPoint])
-def get_cashflow_forecast(days: int = 30, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    acc = db.query(Account).filter(Account.user_id == current_user.id).first()
-    curr_balance = acc.balance if acc else 50000.0
+@router.get("/recurring")
+def recurring(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return detect_recurring(finance.load_txs(db, user), today())
 
-    txs = db.query(Transaction).filter(Transaction.user_id == current_user.id).all()
-    tx_dicts = [{
-        "amount": t.amount,
-        "transaction_type": t.transaction_type,
-        "transaction_date": t.transaction_date.isoformat()
-    } for t in txs]
 
-    return generate_cash_flow_forecast(curr_balance, tx_dicts, days_ahead=days)
+@router.get("/forecast")
+def forecast(days: int = Query(30, ge=7, le=90), user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return forecast_cash_flow(finance.total_balance(db, user), finance.load_txs(db, user), today(), days)
 
-@router.get("/budgets", response_model=List[BudgetStatus])
-def get_budgets_with_forecast(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    budgets = db.query(Budget).filter(Budget.user_id == current_user.id).all()
-    txs = db.query(Transaction).filter(Transaction.user_id == current_user.id).all()
 
-    now = datetime.utcnow()
-    m_txs = [t for t in txs if t.transaction_date.month == now.month and t.transaction_type == "expense"]
+@router.get("/insights")
+def insights(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return build_insights(db, user)
 
-    cat_spending = {}
-    for t in m_txs:
-        cat_name = t.category.name if t.category else "Uncategorized"
-        cat_spending[cat_name] = cat_spending.get(cat_name, 0.0) + t.amount
 
-    days_passed = max(now.day, 1)
-    days_in_month = 30
+@router.get("/budgets", response_model=list[BudgetStatus])
+def list_budgets(user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    return finance.budget_status(db, user)
 
-    res = []
-    for b in budgets:
-        spent = cat_spending.get(b.category_name, 0.0)
-        pct = round((spent / b.amount_limit * 100), 1) if b.amount_limit > 0 else 0.0
-        projected = (spent / days_passed) * days_in_month
-        excess = max(0.0, round(projected - b.amount_limit, 2))
 
-        res.append(BudgetStatus(
-            category_name=b.category_name,
-            limit=b.amount_limit,
-            spent=round(spent, 2),
-            percentage=pct,
-            forecasted_excess=excess
-        ))
-    return res
-
-@router.post("/budgets")
-def set_budget(category_name: str, limit: float, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    b = Budget(user_id=current_user.id, category_id="cat_default", category_name=category_name, amount_limit=limit)
-    db.add(b)
+@router.put("/budgets", response_model=list[BudgetStatus])
+def set_budget(data: BudgetSet, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Create or change the monthly limit for a category."""
+    category = db.scalar(select(Category).where(Category.id == data.category_id, Category.user_id == user.id))
+    if not category:
+        raise HTTPException(404, "Category not found")
+    budget = db.scalar(select(Budget).where(Budget.user_id == user.id, Budget.category_id == category.id))
+    if budget:
+        budget.amount_limit = data.amount_limit
+    else:
+        db.add(Budget(user_id=user.id, **data.model_dump()))
     db.commit()
-    return {"message": "Budget set successfully"}
+    return finance.budget_status(db, user)
 
-@router.get("/insights", response_model=List[InsightOut])
-def get_financial_insights(current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    txs = db.query(Transaction).filter(Transaction.user_id == current_user.id).all()
-    budgets = db.query(Budget).filter(Budget.user_id == current_user.id).all()
 
-    tx_dicts = [{
-        "amount": t.amount,
-        "merchant": t.merchant,
-        "category_name": t.category.name if t.category else "Uncategorized",
-        "transaction_type": t.transaction_type,
-        "transaction_date": t.transaction_date.isoformat()
-    } for t in txs]
-
-    budget_dicts = [{"category_name": b.category_name, "limit": b.amount_limit} for b in budgets]
-
-    return generate_financial_insights(tx_dicts, budget_dicts)
+@router.delete("/budgets/{budget_id}", status_code=204)
+def delete_budget(budget_id: str, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    budget = db.scalar(select(Budget).where(Budget.id == budget_id, Budget.user_id == user.id))
+    if not budget:
+        raise HTTPException(404, "Budget not found")
+    db.delete(budget)
+    db.commit()
+    return Response(status_code=204)

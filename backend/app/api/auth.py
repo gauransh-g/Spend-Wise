@@ -1,92 +1,106 @@
-from fastapi import APIRouter, Depends, HTTPException, status
+import jwt
+from fastapi import APIRouter, Depends, HTTPException, Request, Response
 from fastapi.security import OAuth2PasswordBearer, OAuth2PasswordRequestForm
+from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
-from jose import JWTError, jwt
+
 from app.core.database import get_db
-from app.core.security import verify_password, get_password_hash, create_access_token
-from app.core.config import settings
-from app.models.models import User, Account, Category
-from app.schemas.schemas import UserCreate, UserOut, UserUpdate, Token, AccountCreate
+from app.core.rate_limit import check_rate
+from app.core.security import DUMMY_HASH, create_access_token, decode_access_token, get_password_hash, verify_password
+from app.models.models import User
+from app.schemas.schemas import AccountDelete, PasswordChange, Token, UserCreate, UserOut, UserUpdate
+from app.services.user_service import create_demo_user, create_user, delete_user, purge_expired_demos
 
 router = APIRouter(prefix="/auth", tags=["Auth"])
 oauth2_scheme = OAuth2PasswordBearer(tokenUrl="/api/v1/auth/token")
 
+
 def get_current_user(token: str = Depends(oauth2_scheme), db: Session = Depends(get_db)) -> User:
-    credentials_exception = HTTPException(
-        status_code=status.HTTP_401_UNAUTHORIZED,
-        detail="Could not validate credentials",
-        headers={"WWW-Authenticate": "Bearer"},
-    )
+    error = HTTPException(401, "Please sign in again", headers={"WWW-Authenticate": "Bearer"})
     try:
-        payload = jwt.decode(token, settings.SECRET_KEY, algorithms=[settings.ALGORITHM])
-        user_id: str = payload.get("sub")
-        if user_id is None:
-            raise credentials_exception
-    except JWTError:
-        raise credentials_exception
-        
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None:
-        raise credentials_exception
+        payload = decode_access_token(token)
+    except jwt.InvalidTokenError:
+        raise error from None
+    user = db.get(User, payload["sub"])
+    if not user or payload.get("ver") != user.token_version:
+        raise error
     return user
 
-@router.post("/register", response_model=Token)
-def register(user_in: UserCreate, db: Session = Depends(get_db)):
-    existing = db.query(User).filter(User.email == user_in.email).first()
-    if existing:
-        raise HTTPException(status_code=400, detail="Email already registered")
 
-    user = User(
-        email=user_in.email,
-        hashed_password=get_password_hash(user_in.password),
-        full_name=user_in.full_name,
-        currency=user_in.currency or "INR"
-    )
-    db.add(user)
-    db.commit()
-    db.refresh(user)
+def session_for(user: User) -> dict:
+    return {"access_token": create_access_token(user.id, user.token_version), "user": user}
 
-    # Seed default account & system categories
-    default_acc = Account(user_id=user.id, name="Primary Savings", account_type="savings", balance=0.0, currency=user.currency)
-    db.add(default_acc)
 
-    default_cats = [
-        Category(user_id=user.id, name="Food", icon="Utensils", color="#f59e0b", is_system=True),
-        Category(user_id=user.id, name="Shopping", icon="ShoppingBag", color="#ec4899", is_system=True),
-        Category(user_id=user.id, name="Transport", icon="Car", color="#3b82f6", is_system=True),
-        Category(user_id=user.id, name="Entertainment", icon="Film", color="#8b5cf6", is_system=True),
-        Category(user_id=user.id, name="Bills", icon="Receipt", color="#ef4444", is_system=True),
-        Category(user_id=user.id, name="Healthcare", icon="HeartPulse", color="#10b981", is_system=True),
-        Category(user_id=user.id, name="Income", icon="DollarSign", color="#22c55e", is_system=True),
-        Category(user_id=user.id, name="Other", icon="Tag", color="#6b7280", is_system=True),
-    ]
-    for c in default_cats:
-        db.add(c)
-    db.commit()
+def client_ip(request: Request) -> str:
+    return request.client.host if request.client else "unknown"
 
-    token = create_access_token(subject=user.id)
-    return {"access_token": token, "token_type": "bearer", "user": user}
+
+@router.post("/register", response_model=Token, status_code=201)
+def register(data: UserCreate, request: Request, db: Session = Depends(get_db)):
+    check_rate(f"register:{client_ip(request)}", 10, 3600)
+    if db.scalar(select(User.id).where(User.email == data.email.lower())):
+        raise HTTPException(409, "This email is already registered")
+    try:
+        user = create_user(db, data.email, data.password, data.full_name, data.currency)
+        db.commit()
+    except IntegrityError:  # two sign-ups raced
+        raise HTTPException(409, "This email is already registered") from None
+    return session_for(user)
+
 
 @router.post("/token", response_model=Token)
-def login_for_access_token(form_data: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
-    user = db.query(User).filter(User.email == form_data.username).first()
-    if not user or not verify_password(form_data.password, user.hashed_password):
-        raise HTTPException(status_code=400, detail="Incorrect email or password")
-    
-    token = create_access_token(subject=user.id)
-    return {"access_token": token, "token_type": "bearer", "user": user}
+def login(request: Request, form: OAuth2PasswordRequestForm = Depends(), db: Session = Depends(get_db)):
+    email = form.username.strip().lower()
+    check_rate(f"login-ip:{client_ip(request)}", 30, 300)
+    check_rate(f"login-email:{email}", 10, 300)
+    user = db.scalar(select(User).where(User.email == email))
+    if not verify_password(form.password, user.hashed_password if user else DUMMY_HASH) or not user:
+        raise HTTPException(401, "Incorrect email or password")
+    return session_for(user)
+
+
+@router.post("/demo", response_model=Token, status_code=201)
+def start_demo(request: Request, db: Session = Depends(get_db)):
+    """Create a private sandbox with sample data. It's deleted after DEMO_TTL_HOURS."""
+    check_rate(f"demo-ip:{client_ip(request)}", 10, 3600)
+    check_rate("demo-all", 200, 3600)
+    purge_expired_demos(db)
+    user = create_demo_user(db)
+    db.commit()
+    return session_for(user)
+
 
 @router.get("/me", response_model=UserOut)
-def read_users_me(current_user: User = Depends(get_current_user)):
-    return current_user
+def read_me(user: User = Depends(get_current_user)):
+    return user
+
 
 @router.patch("/me", response_model=UserOut)
-def update_me(payload: UserUpdate, current_user: User = Depends(get_current_user), db: Session = Depends(get_db)):
-    if payload.full_name is not None and payload.full_name.strip():
-        current_user.full_name = payload.full_name.strip()
-    if payload.currency is not None:
-        current_user.currency = payload.currency
-    db.add(current_user)
+def update_me(data: UserUpdate, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    for field, value in data.model_dump(exclude_none=True).items():
+        setattr(user, field, value)
     db.commit()
-    db.refresh(current_user)
-    return current_user
+    return user
+
+
+@router.post("/change-password", response_model=Token)
+def change_password(data: PasswordChange, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    """Signs out every other session and returns a fresh token for this one."""
+    check_rate(f"password:{user.id}", 10, 300)
+    if not verify_password(data.current_password, user.hashed_password):
+        raise HTTPException(400, "Current password is incorrect")
+    user.hashed_password = get_password_hash(data.new_password)
+    user.token_version += 1
+    db.commit()
+    return session_for(user)
+
+
+@router.post("/delete-account", status_code=204)
+def delete_account(data: AccountDelete, user: User = Depends(get_current_user), db: Session = Depends(get_db)):
+    check_rate(f"password:{user.id}", 10, 300)
+    if not user.is_demo and not verify_password(data.password, user.hashed_password):
+        raise HTTPException(400, "Password is incorrect")
+    delete_user(db, user)
+    db.commit()
+    return Response(status_code=204)
